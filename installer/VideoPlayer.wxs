@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Instalador MSI do Video Player (WiX v5).
+
+  Gerado por build-installers.ps1:
+    wix build installer\VideoPlayer.wxs -arch x64 -d StageDir=... -d IconPath=... -o dist\VideoPlayer.msi
+
+  O StageDir contém video_player.exe, DLLs e plugins (libVLC/FFmpeg/SDL2).
+  Se mudar de versão, atualize o Version abaixo (e o .iss / updater.hpp).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Video Player"
+           Manufacturer="Projeto Padrão"
+           Version="0.3.5"
+           UpgradeCode="ca27008e-ba24-4c63-9f2a-6d0c68109ae8"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="Uma versão mais recente do Video Player já está instalada." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Video Player" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppProgramMenuDir" Name="Video Player" />
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="Video Player" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <!-- Todos os arquivos do staging (exe + DLLs + plugins). -->
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.StageDir)\**" />
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="AppProgramMenuDir"
+               Guid="bffc94de-15b6-4b23-9b43-564988b312d3">
+      <Shortcut Id="AppShortcut" Name="Video Player"
+                Target="[INSTALLFOLDER]video_player.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon" />
+      <RemoveFolder Id="RemoveAppProgramMenuDir" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\VideoPlayer" Name="installed"
+                     Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+  </Fragment>
+</Wix>

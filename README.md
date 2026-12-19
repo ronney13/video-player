@@ -1,0 +1,157 @@
+<p align="center">
+  <img src="docs/icon.png" width="120" alt="Video Player">
+</p>
+
+<h1 align="center">Video Player</h1>
+
+<p align="center">
+  Player de vídeo em <b>C++</b> para <b>Windows 11</b>, com interface <b>liquid glass</b>
+  e três backends de reprodução.
+</p>
+
+<p align="center">
+  <img src="docs/screenshot-dark.png" width="49%" alt="Tema escuro">
+  <img src="docs/screenshot-light.png" width="49%" alt="Tema claro">
+</p>
+
+## ✨ Recursos
+
+### Interface
+- Janela sem borda com cantos arredondados, sombra e redimensionamento pelas bordas
+- Barra de controles em vidro desenhada sob medida (GDI+): gradientes translúcidos,
+  borda luminosa, aurora desfocada (blur gaussiano aproximado) por trás do vidro
+- Botão de play, volume e barra de progresso no estilo **liquid glass**
+- Tema **claro/escuro automático**, seguindo o modo do Windows em tempo real
+  (ou forçado com `VIDEO_PLAYER_THEME=light|dark`)
+- Ícones vetoriais, estados de hover, duplo clique no vídeo para tela cheia
+
+### Reprodução (3 backends)
+| Backend | Usa | Formatos |
+|---|---|---|
+| **libVLC** | libvlc | praticamente todos |
+| **FFmpeg + SDL2** | demux/decode FFmpeg, render/áudio SDL2 | todos que o FFmpeg conhece |
+| **Media Foundation** | MFPlay + codecs do Windows | o que o Windows tiver codec |
+
+Escolha automática (libVLC → FFmpeg → Media Foundation) ou forçada com
+`--backend=vlc|ffmpeg|mf`.
+
+### Controles
+- Play/pause, seek ±5s, início, volume, mudo, abrir arquivo, tela cheia
+- Arrastar-e-soltar vídeo na janela
+- Linha de comando: `video_player.exe "filme.mkv"`
+- Filtro da caixa de abrir com 19 extensões (MP4, M4V, MKV, AVI, MOV, WMV, ASF,
+  WebM, MPG, MPEG, M2TS, MTS, TS, 3GP, 3G2, FLV, OGV, VOB, DIVX)
+
+### Ajustes (`S`)
+- Trocar backend ao vivo (Automático / libVLC / FFmpeg / Media Foundation)
+- Atualizações automáticas on/off
+- Avisar antes de instalar atualização
+- Associar arquivos de vídeo
+- Salvos em `%APPDATA%\VideoPlayer\settings.ini`
+
+### Associação de arquivos
+- Registra o app para abrir vídeos (ProgID, "Abrir com" e Capabilities)
+- Abre a página de Aplicativos padrão do Windows para confirmar
+  (tecla `D`, opção no instalador ou `--register-associations`)
+
+### Atualização automática
+- Consulta um manifesto JSON ao abrir
+- Se houver versão nova: baixa, instala em silêncio e reabre sozinho
+- Servidor de teste incluso em `update-server/` (`server.ps1` + `publish.ps1`)
+- Flags: `--no-update`, `--update-prompt`, `--update-url=...`, `--check-update`
+
+### Instaladores
+- **EXE** (Inno Setup): assistente em português, ícone e imagens personalizados,
+  opção de associação de vídeos e atalho na área de trabalho
+- **MSI** (WiX): instalação para todos os usuários, atalho no Menu Iniciar
+
+## 🖥️ Plataformas
+
+| Plataforma | Estado |
+|---|---|
+| **Windows 11** (x64) | ✅ suportado |
+| **Linux** | 🚧 em breve |
+| — Ubuntu e derivados (Debian/DEB) | 🚧 em breve |
+| — Fedora e derivados (RPM) | 🚧 em breve |
+| — Arch Linux e derivados | 🚧 em breve |
+
+O código foi escrito com portabilidade em mente (CMake, backends separados),
+mas por enquanto só a build de Windows está pronta.
+
+## 📁 Estrutura
+
+```
+video-player/
+├── CMakeLists.txt
+├── setup-deps.ps1          # baixa libVLC/SDL2/FFmpeg para vendor\
+├── build-installers.ps1    # compila e gera MSI + EXE em dist\
+├── tools/make-assets.ps1   # gera ícone e imagens do instalador
+├── assets/                 # app.ico, wizard.bmp...
+├── installer/              # .iss (Inno) e .wxs (WiX)
+├── update-server/          # servidor de atualização local
+├── src/
+│   ├── main.cpp            # janela + interface glass + atalhos
+│   ├── player.hpp          # interface IVideoPlayer
+│   ├── player_mf.cpp       # backend Media Foundation
+│   ├── player_vlc.cpp      # backend libVLC
+│   ├── player_ffmpeg.cpp   # backend FFmpeg + SDL2
+│   ├── updater.hpp/.cpp    # auto-atualização (WinHTTP)
+│   ├── associations.hpp/.cpp  # associação de arquivos
+│   ├── settings.hpp/.cpp   # configurações persistentes
+│   └── app.rc.in           # recurso do ícone
+└── tests/mf_min.cpp        # teste mínimo do MFPlay (diagnóstico)
+```
+
+## 🔧 Compilar (Windows)
+
+Requisitos: MSVC (Build Tools com workload C++), CMake 3.20+.
+
+```sh
+# dependências opcionais dos backends alternativos
+powershell -ExecutionPolicy Bypass -File setup-deps.ps1
+powershell -ExecutionPolicy Bypass -File tools\make-assets.ps1
+
+# compilar
+cmake -B build
+cmake --build build --config Release
+```
+
+O executável sai em `build\Release\video_player.exe`. Sem as dependências
+opcionais, compila só com o backend Media Foundation.
+
+## 📦 Instaladores
+
+```sh
+powershell -ExecutionPolicy Bypass -File build-installers.ps1
+```
+
+Gera `dist\VideoPlayerSetup.exe` (Inno Setup) e `dist\VideoPlayer.msi` (WiX).
+Requer Inno Setup 6 e WiX v5 (opcionais, cada um gera seu formato).
+
+## ⌨️ Atalhos
+
+| Tecla | Ação |
+|---|---|
+| Espaço | Play / Pause |
+| ← / → | Voltar / avançar 5s |
+| Home | Voltar ao início |
+| ↑ / ↓ | Volume |
+| M | Mudo |
+| S | Ajustes |
+| D | Registrar associações e abrir "Aplicativos padrão" |
+| O | Abrir arquivo |
+| F / F11 | Tela cheia |
+| Esc | Sair da tela cheia / fechar |
+
+Roda do mouse ajusta o volume. Duplo clique no vídeo alterna tela cheia.
+
+## 📜 Licença
+
+Este projeto é distribuído sob a **GNU General Public License v3.0** (ver
+[LICENSE](LICENSE)).
+
+Bibliotecas de terceiros usadas nos binários:
+- [FFmpeg](https://ffmpeg.org/) (build GPL) — GPL
+- [libVLC](https://www.videolan.org/) — LGPL 2.1+
+- [SDL2](https://www.libsdl.org/) — zlib
+- Media Foundation / GDI+ / WinHTTP / DWM — APIs do Windows

@@ -1,0 +1,11 @@
+build/
+dist/
+vendor/
+update-server/files/
+*.exe
+*.msi
+*.obj
+*.o
+*.pdb
+.vs/
+out/

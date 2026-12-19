@@ -1,0 +1,133 @@
+// Backend de reprodução usando libVLC: toca praticamente qualquer formato.
+
+#include "player.hpp"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <vlc/vlc.h>
+
+#include <algorithm>
+#include <string>
+
+namespace {
+
+std::string ToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                     nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                        s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+class VLCPlayer final : public IVideoPlayer {
+public:
+    explicit VLCPlayer(HWND hwnd) : m_hwnd(hwnd) {
+        static const char* args[] = {
+            "--quiet",
+            "--no-video-title-show",
+            "--no-stats",
+        };
+        m_vlc = libvlc_new(3, args);
+    }
+
+    ~VLCPlayer() override {
+        Close();
+        if (m_vlc) libvlc_release(m_vlc);
+    }
+
+    VLCPlayer(const VLCPlayer&) = delete;
+    VLCPlayer& operator=(const VLCPlayer&) = delete;
+
+    const char* Name() const override { return "libVLC"; }
+
+    bool Open(const std::wstring& path) override {
+        if (!m_vlc) return false;
+        Close();
+
+        const std::string utf8 = ToUtf8(path);
+        m_media = libvlc_media_new_path(m_vlc, utf8.c_str());
+        if (!m_media) return false;
+
+        m_mp = libvlc_media_player_new_from_media(m_media);
+        if (!m_mp) return false;
+
+        libvlc_media_player_set_hwnd(m_mp, m_hwnd);
+        libvlc_media_player_play(m_mp);
+        libvlc_audio_set_volume(m_mp, VolumeToVlc());
+        libvlc_audio_set_mute(m_mp, m_mute ? 1 : 0);
+        return true;
+    }
+
+    void Close() override {
+        if (m_mp) {
+            libvlc_media_player_stop(m_mp);
+            libvlc_media_player_release(m_mp);
+            m_mp = nullptr;
+        }
+        if (m_media) {
+            libvlc_media_release(m_media);
+            m_media = nullptr;
+        }
+    }
+
+    void Play() override {
+        if (m_mp) libvlc_media_player_play(m_mp);
+    }
+
+    void Pause() override {
+        if (m_mp) libvlc_media_player_set_pause(m_mp, 1);
+    }
+
+    void Stop() override {
+        if (m_mp) libvlc_media_player_stop(m_mp);
+    }
+
+    bool IsPlaying() const override {
+        return m_mp && libvlc_media_player_is_playing(m_mp) != 0;
+    }
+
+    double Position() const override {
+        return m_mp ? static_cast<double>(libvlc_media_player_get_time(m_mp)) / 1000.0 : 0.0;
+    }
+
+    double Duration() const override {
+        return m_mp ? static_cast<double>(libvlc_media_player_get_length(m_mp)) / 1000.0 : 0.0;
+    }
+
+    void SeekTo(double s) override {
+        if (m_mp) libvlc_media_player_set_time(m_mp, static_cast<libvlc_time_t>(s * 1000.0));
+    }
+
+    void SetVolume(float v) override {
+        m_volume = std::clamp(v, 0.0f, 1.0f);
+        if (m_mp) libvlc_audio_set_volume(m_mp, VolumeToVlc());
+    }
+
+    float Volume() const override { return m_volume; }
+
+    void SetMute(bool mute) override {
+        m_mute = mute;
+        if (m_mp) libvlc_audio_set_mute(m_mp, mute ? 1 : 0);
+    }
+
+    bool Mute() const override { return m_mute; }
+
+private:
+    int VolumeToVlc() const { return static_cast<int>(m_volume * 100.0f + 0.5f); }
+
+    HWND m_hwnd = nullptr;
+    libvlc_instance_t* m_vlc = nullptr;
+    libvlc_media_player_t* m_mp = nullptr;
+    libvlc_media_t* m_media = nullptr;
+    float m_volume = 1.0f;
+    bool m_mute = false;
+};
+
+}  // namespace
+
+IVideoPlayer* CreateVLCPlayer(void* hwnd) {
+    return new VLCPlayer(static_cast<HWND>(hwnd));
+}
