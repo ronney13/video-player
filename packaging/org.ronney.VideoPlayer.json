@@ -1,7 +1,7 @@
 {
   "app-id": "org.ronney.VideoPlayer",
   "runtime": "org.freedesktop.Platform",
-  "runtime-version": "24.08",
+  "runtime-version": "26.08",
   "sdk": "org.freedesktop.Sdk",
   "command": "video_player",
   "finish-args": [
@@ -16,6 +16,7 @@
     {
       "name": "SDL2",
       "buildsystem": "cmake",
+      "builddir": true,
       "config-opts": [
         "-DSDL_SHARED=ON",
         "-DSDL_STATIC=OFF",
@@ -32,8 +33,10 @@
     {
       "name": "SDL2_ttf",
       "buildsystem": "cmake",
+      "builddir": true,
       "config-opts": [
-        "-DSDL2TTF_SAMPLES=OFF"
+        "-DSDL2TTF_SAMPLES=OFF",
+        "-DCMAKE_INSTALL_LIBDIR=lib"
       ],
       "sources": [
         {
@@ -66,6 +69,11 @@
       "builddir": true,
       "config-opts": [
         "-DCMAKE_BUILD_TYPE=Release"
+      ],
+      "post-install": [
+        "sed -i 's/^Icon=video-player/Icon=org.ronney.VideoPlayer/' /app/share/applications/video-player.desktop",
+        "mv /app/share/applications/video-player.desktop /app/share/applications/org.ronney.VideoPlayer.desktop",
+        "mv /app/share/icons/hicolor/256x256/apps/video-player.png /app/share/icons/hicolor/256x256/apps/org.ronney.VideoPlayer.png"
       ],
       "sources": [
         {

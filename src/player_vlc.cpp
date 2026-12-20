@@ -152,11 +152,7 @@ public:
 private:
     int VolumeToVlc() const { return static_cast<int>(m_volume * 100.0f + 0.5f); }
 
-#ifdef _WIN32
-    HWND m_hwnd = nullptr;
-#else
-    uintptr_t m_window = 0;
-#endif
+    uintptr_t m_window = 0;  // HWND (Windows) ou XID (Linux)
     libvlc_instance_t* m_vlc = nullptr;
     libvlc_media_player_t* m_mp = nullptr;
     libvlc_media_t* m_media = nullptr;
