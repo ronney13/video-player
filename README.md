@@ -69,37 +69,41 @@ Escolha automática (libVLC → FFmpeg → Media Foundation) ou forçada com
 
 | Plataforma | Estado |
 |---|---|
-| **Windows 11** (x64) | ✅ suportado |
-| **Linux** | 🚧 em breve |
-| — Ubuntu e derivados (Debian/DEB) | 🚧 em breve |
-| — Fedora e derivados (RPM) | 🚧 em breve |
-| — Arch Linux e derivados | 🚧 em breve |
+| **Windows 11** (x64) | ✅ suportado (EXE + MSI) |
+| **Linux** | ✅ suporte inicial |
+| — Ubuntu / Linux Mint / Debian (`.deb`) | ✅ |
+| — Fedora e derivados (`.rpm`) | ✅ |
+| — AppImage (qualquer distro) | ✅ |
+| — Arch Linux | ✅ PKGBUILD |
+| — Flatpak | 🚧 manifesto pronto (`packaging/`) |
 
-O código foi escrito com portabilidade em mente (CMake, backends separados),
-mas por enquanto só a build de Windows está pronta.
+No Linux a interface é desenhada via SDL2 e o vídeo é embutido numa janela X11
+filha (funciona em X11 e via XWayland). Backends no Linux: libVLC e FFmpeg.
 
 ## 📁 Estrutura
 
 ```
 video-player/
-├── CMakeLists.txt
-├── setup-deps.ps1          # baixa libVLC/SDL2/FFmpeg para vendor\
-├── build-installers.ps1    # compila e gera MSI + EXE em dist\
-├── tools/make-assets.ps1   # gera ícone e imagens do instalador
-├── assets/                 # app.ico, wizard.bmp...
-├── installer/              # .iss (Inno) e .wxs (WiX)
-├── update-server/          # servidor de atualização local
+├── CMakeLists.txt           # Windows e Linux
+├── setup-deps.ps1           # baixa libVLC/SDL2/FFmpeg p/ o build Windows
+├── build-installers.ps1     # compila e gera MSI + EXE em dist\
+├── tools/make-assets.ps1    # gera ícone e imagens do instalador
+├── assets/                  # app.ico, wizard.bmp, fontes do Linux
+├── installer/               # .iss (Inno) e .wxs (WiX)
+├── packaging/               # deb/rpm/AppImage (script), Flatpak, PKGBUILD, .desktop
+├── update-server/           # servidor de atualização local
 ├── src/
-│   ├── main.cpp            # janela + interface glass + atalhos
-│   ├── player.hpp          # interface IVideoPlayer
-│   ├── player_mf.cpp       # backend Media Foundation
-│   ├── player_vlc.cpp      # backend libVLC
-│   ├── player_ffmpeg.cpp   # backend FFmpeg + SDL2
-│   ├── updater.hpp/.cpp    # auto-atualização (WinHTTP)
-│   ├── associations.hpp/.cpp  # associação de arquivos
-│   ├── settings.hpp/.cpp   # configurações persistentes
-│   └── app.rc.in           # recurso do ícone
-└── tests/mf_min.cpp        # teste mínimo do MFPlay (diagnóstico)
+│   ├── main.cpp             # Windows: janela + interface glass + atalhos
+│   ├── main_linux.cpp       # Linux: SDL2 + canvas de software + X11 do vídeo
+│   ├── player.hpp           # interface IVideoPlayer
+│   ├── player_mf.cpp        # backend Media Foundation (Windows)
+│   ├── player_vlc.cpp       # backend libVLC
+│   ├── player_ffmpeg.cpp    # backend FFmpeg + SDL2
+│   ├── updater.hpp/.cpp     # auto-atualização (WinHTTP)
+│   ├── associations.hpp/.cpp  # associação de arquivos (Windows)
+│   ├── settings.hpp/.cpp    # configurações persistentes
+│   └── app.rc.in            # recurso do ícone
+└── tests/mf_min.cpp         # teste mínimo do MFPlay (diagnóstico)
 ```
 
 ## 🔧 Compilar (Windows)
@@ -118,6 +122,33 @@ cmake --build build --config Release
 
 O executável sai em `build\Release\video_player.exe`. Sem as dependências
 opcionais, compila só com o backend Media Foundation.
+
+## 🔧 Compilar (Linux)
+
+Dependências (Ubuntu 24.04 / Linux Mint 22 / Debian):
+
+```sh
+sudo apt install build-essential cmake pkg-config libsdl2-dev libsdl2-ttf-dev \
+    libvlc-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+    libswresample-dev libx11-dev
+```
+
+Compilar e empacotar:
+
+```sh
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux -j
+bash packaging/build-linux-packages.sh   # .deb + .rpm + AppImage em dist-linux/
+```
+
+Flatpak (manifest em `packaging/org.ronney.VideoPlayer.json`):
+
+```sh
+flatpak-builder --install-deps-from=flathub --force-clean builddir \
+    packaging/org.ronney.VideoPlayer.json
+```
+
+Arch Linux: `packaging/PKGBUILD` (`makepkg -si`).
 
 ## 📦 Instaladores
 

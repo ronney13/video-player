@@ -1,0 +1,25 @@
+# Maintainer: ronney13 <ronney13@users.noreply.github.com>
+pkgname=video-player
+pkgver=0.3.5
+pkgrel=1
+pkgdesc="Player de video em C++ com interface liquid glass"
+arch=('x86_64')
+url="https://github.com/ronney13/video-player"
+license=('GPL-3.0-or-later')
+depends=('sdl2' 'sdl2_ttf' 'libx11' 'vlc' 'ffmpeg')
+makedepends=('cmake' 'ninja')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+build() {
+    cd "$pkgname"
+    cmake -S . -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr
+    cmake --build build
+}
+
+package() {
+    cd "$pkgname"
+    DESTDIR="$pkgdir" cmake --install build
+}

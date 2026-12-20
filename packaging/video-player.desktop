@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Video Player
+GenericName=Player de vídeo
+Comment=Player de vídeo em C++ com interface liquid glass
+Exec=video_player %f
+Icon=video-player
+Terminal=false
+Categories=AudioVideo;Player;Video;
+MimeType=video/mp4;video/x-matroska;video/x-msvideo;video/quicktime;video/webm;video/mpeg;video/x-ms-wmv;video/x-flv;video/mp2t;video/3gpp;video/ogg;video/x-ms-asf;video/mp4v-es;video/vnd.divx;application/ogg;

@@ -2,29 +2,57 @@
 
 #include "player.hpp"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
+#endif
 
 #include <vlc/vlc.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 
 namespace {
 
 std::string ToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
+#ifdef _WIN32
     const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
                                      nullptr, 0, nullptr, nullptr);
     std::string s(static_cast<size_t>(n), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
                         s.data(), n, nullptr, nullptr);
     return s;
+#else
+    // wchar_t é UTF-32 no Linux
+    std::string out;
+    for (const wchar_t wc : w) {
+        const uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += static_cast<char>(0xE0 | (cp >> 12));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (cp >> 18));
+            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    }
+    return out;
+#endif
 }
 
 class VLCPlayer final : public IVideoPlayer {
 public:
-    explicit VLCPlayer(HWND hwnd) : m_hwnd(hwnd) {
+    explicit VLCPlayer(uintptr_t window) : m_window(window) {
         static const char* args[] = {
             "--quiet",
             "--no-video-title-show",
@@ -54,7 +82,13 @@ public:
         m_mp = libvlc_media_player_new_from_media(m_media);
         if (!m_mp) return false;
 
-        libvlc_media_player_set_hwnd(m_mp, m_hwnd);
+        if (m_window) {
+#ifdef _WIN32
+            libvlc_media_player_set_hwnd(m_mp, reinterpret_cast<HWND>(m_window));
+#else
+            libvlc_media_player_set_xwindow(m_mp, static_cast<uint32_t>(m_window));
+#endif
+        }
         libvlc_media_player_play(m_mp);
         libvlc_audio_set_volume(m_mp, VolumeToVlc());
         libvlc_audio_set_mute(m_mp, m_mute ? 1 : 0);
@@ -118,7 +152,11 @@ public:
 private:
     int VolumeToVlc() const { return static_cast<int>(m_volume * 100.0f + 0.5f); }
 
+#ifdef _WIN32
     HWND m_hwnd = nullptr;
+#else
+    uintptr_t m_window = 0;
+#endif
     libvlc_instance_t* m_vlc = nullptr;
     libvlc_media_player_t* m_mp = nullptr;
     libvlc_media_t* m_media = nullptr;
@@ -128,6 +166,6 @@ private:
 
 }  // namespace
 
-IVideoPlayer* CreateVLCPlayer(void* hwnd) {
-    return new VLCPlayer(static_cast<HWND>(hwnd));
+IVideoPlayer* CreateVLCPlayer(void* window) {
+    return new VLCPlayer(reinterpret_cast<uintptr_t>(window));
 }

@@ -3,9 +3,11 @@
 
 #include "player.hpp"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#endif
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -38,20 +40,44 @@ double NowSeconds() {
 
 std::string ToUtf8(const std::wstring& w) {
     if (w.empty()) return {};
+#ifdef _WIN32
     const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
                                      nullptr, 0, nullptr, nullptr);
     std::string s(static_cast<size_t>(n), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
                         s.data(), n, nullptr, nullptr);
     return s;
+#else
+    // wchar_t é UTF-32 no Linux
+    std::string out;
+    for (const wchar_t wc : w) {
+        const uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp < 0x80) {
+            out += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            out += static_cast<char>(0xC0 | (cp >> 6));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out += static_cast<char>(0xE0 | (cp >> 12));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | (cp >> 18));
+            out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    }
+    return out;
+#endif
 }
 
 class FFmpegPlayer final : public IVideoPlayer {
 public:
-    explicit FFmpegPlayer(HWND hwnd) : m_hwnd(hwnd) {
+    explicit FFmpegPlayer(void* window) : m_window(window) {
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) return;
         m_sdlReady = true;
-        m_sdlWindow = SDL_CreateWindowFrom(hwnd);
+        m_sdlWindow = SDL_CreateWindowFrom(m_window);
         if (!m_sdlWindow) return;
         m_renderer = SDL_CreateRenderer(m_sdlWindow, -1, SDL_RENDERER_ACCELERATED);
         if (!m_renderer) m_renderer = SDL_CreateRenderer(m_sdlWindow, -1, 0);
@@ -497,7 +523,7 @@ private:
     // ------------------------------------------------------------------
     // Membros
     // ------------------------------------------------------------------
-    HWND m_hwnd = nullptr;
+    void* m_window = nullptr;
     bool m_sdlReady = false;
     SDL_Window* m_sdlWindow = nullptr;
     SDL_Renderer* m_renderer = nullptr;
@@ -550,6 +576,6 @@ private:
 
 }  // namespace
 
-IVideoPlayer* CreateFFmpegPlayer(void* hwnd) {
-    return new FFmpegPlayer(static_cast<HWND>(hwnd));
+IVideoPlayer* CreateFFmpegPlayer(void* window) {
+    return new FFmpegPlayer(window);
 }

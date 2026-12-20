@@ -1,5 +1,7 @@
 build/
+build-linux/
 dist/
+dist-linux/
 vendor/
 update-server/files/
 *.exe
@@ -9,3 +11,4 @@ update-server/files/
 *.pdb
 .vs/
 out/
+.flatpak-builder/

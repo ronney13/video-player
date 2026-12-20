@@ -7,6 +7,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 set(ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 
+# ===========================================================================
+# Windows
+# ===========================================================================
+if(WIN32)
+
 # ícone do app (gerado por tools/make-assets.ps1)
 set(APP_ICON "${ROOT}/assets/app.ico")
 if(NOT EXISTS "${APP_ICON}")
@@ -39,7 +44,8 @@ endif()
 
 # ---------------------------------------------------------------------------
 # libVLC (opcional) - vendor\libvlc via setup-deps.ps1
-# ---------------------------------------------------------------------------set(VLC_ROOT "${ROOT}/vendor/libvlc" CACHE PATH "SDK do libVLC")
+# ---------------------------------------------------------------------------
+set(VLC_ROOT "${ROOT}/vendor/libvlc" CACHE PATH "SDK do libVLC")
 if(EXISTS "${VLC_ROOT}/lib/libvlc.lib" AND EXISTS "${VLC_ROOT}/include/vlc/vlc.h")
     message(STATUS "libVLC: ${VLC_ROOT}")
     target_sources(video_player PRIVATE src/player_vlc.cpp)
@@ -100,3 +106,42 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(mf_min WIN32 tests/mf_min.cpp)
 target_link_libraries(mf_min PRIVATE mfplay mfplat mfuuid mf ole32 shell32)
+
+# ===========================================================================
+# Linux
+# ===========================================================================
+else()
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2 SDL2_ttf)
+pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
+
+add_executable(video_player src/main_linux.cpp)
+target_compile_definitions(video_player PRIVATE APP_VERSION="${PROJECT_VERSION}")
+target_link_libraries(video_player PRIVATE PkgConfig::SDL2 PkgConfig::X11)
+target_compile_options(video_player PRIVATE -Wall -Wextra)
+
+# libVLC do sistema
+pkg_check_modules(VLC IMPORTED_TARGET libvlc)
+if(VLC_FOUND)
+    message(STATUS "libVLC: sistema")
+    target_sources(video_player PRIVATE src/player_vlc.cpp)
+    target_link_libraries(video_player PRIVATE PkgConfig::VLC)
+    target_compile_definitions(video_player PRIVATE HAVE_VLC=1)
+endif()
+
+# FFmpeg do sistema
+pkg_check_modules(FFMPEG IMPORTED_TARGET libavformat libavcodec libavutil libswscale libswresample)
+if(FFMPEG_FOUND)
+    message(STATUS "FFmpeg: sistema")
+    target_sources(video_player PRIVATE src/player_ffmpeg.cpp)
+    target_link_libraries(video_player PRIVATE PkgConfig::FFMPEG)
+    target_compile_definitions(video_player PRIVATE HAVE_FFMPEG=1)
+endif()
+
+install(TARGETS video_player RUNTIME DESTINATION bin)
+install(DIRECTORY assets/fonts DESTINATION share/video-player)
+install(FILES packaging/video-player.desktop DESTINATION share/applications)
+install(FILES docs/icon.png DESTINATION share/icons/hicolor/256x256/apps RENAME video-player.png)
+
+endif()

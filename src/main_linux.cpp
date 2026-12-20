@@ -1,0 +1,986 @@
+// Video Player para Linux - SDL2 (janela/UI) + libVLC/FFmpeg (vídeo).
+//
+// A interface "liquid glass" é desenhada num canvas de software (com blend,
+// cantos arredondados com anti-alias, gradientes, blur e texto via SDL_ttf) e
+// enviada para a janela SDL como textura.
+//
+// O vídeo é renderizado numa janela X11 filha (criada com Xlib) embutida na
+// janela SDL: libVLC recebe o XID via libvlc_media_player_set_xwindow e o
+// backend FFmpeg usa SDL_CreateWindowFrom no mesmo XID.
+//
+// Atalhos:  Espaço play/pause | ←→ ±5s | Home início | ↑↓ volume | M mudo
+//           O abrir | F/F11 tela cheia | Esc sair/fechar
+// Arraste um vídeo para a janela para abrir.
+
+#include <SDL.h>
+#include <SDL_syswm.h>
+#include <SDL_ttf.h>
+#include <X11/Xlib.h>
+
+#include "player.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Constantes / estado
+// ---------------------------------------------------------------------------
+constexpr int kMargin = 12;
+constexpr int kBarHeight = 92;
+constexpr float kBarRadius = 18.0f;
+
+constexpr uint32_t kWindowBg = 0xFF0C0C10;
+constexpr uint32_t kPanelTop = 0xD6282A38;
+constexpr uint32_t kPanelBottom = 0xC412131B;
+constexpr uint32_t kBorder = 0x38FFFFFF;
+constexpr uint32_t kTextColor = 0xFFECEEF5;
+constexpr uint32_t kMutedColor = 0xAAAAA6B9;
+constexpr uint32_t kIconColor = 0xC8DCDEE8;
+constexpr uint32_t kAccentA = 0xFF8B5CF6;
+constexpr uint32_t kAccentB = 0xFF22D3EE;
+
+SDL_Window* g_window = nullptr;
+SDL_Renderer* g_renderer = nullptr;
+SDL_Texture* g_texture = nullptr;
+int g_winW = 1100;
+int g_winH = 680;
+
+IVideoPlayer* g_player = nullptr;
+std::string g_filePath;
+std::string g_fileName;
+
+struct X11Video {
+    Display* display = nullptr;
+    Window parent = 0;
+    Window child = 0;
+    int x = 0, y = 0, w = 100, h = 100;
+} g_x11;
+
+TTF_Font* g_font = nullptr;
+TTF_Font* g_fontBold = nullptr;
+TTF_Font* g_fontSmall = nullptr;
+
+bool g_fullscreen = false;
+
+enum class Hit { Nothing, Play, Open, Fullscreen, Close, Seek, Volume };
+Hit g_hover = Hit::Nothing;
+bool g_dragSeek = false;
+bool g_dragVolume = false;
+
+struct UiLayout {
+    SDL_Rect bar{};
+    SDL_Rect play{};
+    SDL_Rect open{};
+    SDL_Rect fullscreen{};
+    SDL_Rect close{};
+    SDL_Rect seek{};
+    SDL_Rect volume{};
+    bool visible = true;
+};
+UiLayout g_layout;
+
+// ---------------------------------------------------------------------------
+// Helpers de cor / texto
+// ---------------------------------------------------------------------------
+uint32_t LerpColor(uint32_t a, uint32_t b, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    auto ch = [&](int shift) {
+        const int ca = (a >> shift) & 255;
+        const int cb = (b >> shift) & 255;
+        return static_cast<uint32_t>(ca + (cb - ca) * t);
+    };
+    return (ch(24) << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0);
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    std::wstring out;
+    size_t i = 0;
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = c;
+        int extra = 0;
+        if (c >= 0xF0) { cp = c & 0x07; extra = 3; }
+        else if (c >= 0xE0) { cp = c & 0x0F; extra = 2; }
+        else if (c >= 0xC0) { cp = c & 0x1F; extra = 1; }
+        for (int k = 0; k < extra && i + 1 + k < s.size(); ++k)
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i + 1 + k]) & 0x3F);
+        out += static_cast<wchar_t>(cp);
+        i += 1 + extra;
+    }
+    return out;
+}
+
+std::string FormatTime(double seconds) {
+    if (!std::isfinite(seconds) || seconds < 0) seconds = 0;
+    const int total = static_cast<int>(seconds + 0.5);
+    char buf[32];
+    if (total >= 3600) std::snprintf(buf, sizeof(buf), "%d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60);
+    else std::snprintf(buf, sizeof(buf), "%d:%02d", total / 60, total % 60);
+    return buf;
+}
+
+std::string ExeDir() {
+    char buf[4096] = {};
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return ".";
+    std::string path(buf, static_cast<size_t>(n));
+    const size_t slash = path.find_last_of('/');
+    return slash == std::string::npos ? "." : path.substr(0, slash);
+}
+
+TTF_Font* LoadFont(const std::vector<std::string>& candidates, int size) {
+    for (const auto& path : candidates) {
+        if (TTF_Font* f = TTF_OpenFont(path.c_str(), size)) return f;
+    }
+    return nullptr;
+}
+
+void InitFonts() {
+    const std::string exe = ExeDir();
+    std::vector<std::string> regular = {
+        exe + "/fonts/DejaVuSans.ttf",
+        exe + "/../share/video-player/fonts/DejaVuSans.ttf",
+        "/usr/share/video-player/fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+    };
+    std::vector<std::string> bold;
+    for (const auto& p : regular) {
+        std::string b = p;
+        const size_t pos = b.find("DejaVuSans.ttf");
+        if (pos != std::string::npos) b.replace(pos, 14, "DejaVuSans-Bold.ttf");
+        bold.push_back(b);
+    }
+
+    g_font = LoadFont(regular, 14);
+    g_fontBold = LoadFont(bold, 15);
+    g_fontSmall = LoadFont(regular, 12);
+    if (!g_fontBold) g_fontBold = g_font;
+    if (!g_fontSmall) g_fontSmall = g_font;
+}
+
+// ---------------------------------------------------------------------------
+// Canvas de software
+// ---------------------------------------------------------------------------
+struct Canvas {
+    int w = 0;
+    int h = 0;
+    std::vector<uint32_t> px;
+
+    void Resize(int nw, int nh) {
+        if (nw == w && nh == h) return;
+        w = nw;
+        h = nh;
+        px.assign(static_cast<size_t>(w) * h, kWindowBg);
+    }
+
+    void Clear(uint32_t c) { std::fill(px.begin(), px.end(), c); }
+
+    void Blend(int x, int y, uint32_t c, uint8_t cov = 255) {
+        if (x < 0 || y < 0 || x >= w || y >= h) return;
+        const uint32_t a = (((c >> 24) & 255) * cov) / 255;
+        if (!a) return;
+        uint32_t& dst = px[static_cast<size_t>(y) * w + x];
+        const uint32_t ia = 255 - a;
+        const uint32_t r = (((c >> 16) & 255) * a + ((dst >> 16) & 255) * ia) / 255;
+        const uint32_t g = (((c >> 8) & 255) * a + ((dst >> 8) & 255) * ia) / 255;
+        const uint32_t b = ((c & 255) * a + (dst & 255) * ia) / 255;
+        dst = 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+
+    static float RoundCov(float x, float y, float l, float t, float r, float b, float radius) {
+        const float cx = (l + r) / 2;
+        const float cy = (t + b) / 2;
+        const float hx = (r - l) / 2 - radius;
+        const float hy = (b - t) / 2 - radius;
+        const float dx = std::max(std::abs(x - cx) - hx, 0.0f);
+        const float dy = std::max(std::abs(y - cy) - hy, 0.0f);
+        const float dist = std::sqrt(dx * dx + dy * dy) - radius;
+        return std::clamp(0.5f - dist, 0.0f, 1.0f);
+    }
+
+    void FillRound(int x0, int y0, int x1, int y1, float radius, uint32_t color) {
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const float cov = RoundCov(x + 0.5f, y + 0.5f,
+                                           (float)x0, (float)y0, (float)x1, (float)y1, radius);
+                if (cov > 0) Blend(x, y, color, static_cast<uint8_t>(cov * 255 + 0.5f));
+            }
+        }
+    }
+
+    void VGradRound(int x0, int y0, int x1, int y1, float radius,
+                    uint32_t top, uint32_t bottom) {
+        for (int y = y0; y < y1; ++y) {
+            const float t = static_cast<float>(y - y0) / std::max(1, y1 - y0);
+            const uint32_t c = LerpColor(top, bottom, t);
+            for (int x = x0; x < x1; ++x) {
+                const float cov = RoundCov(x + 0.5f, y + 0.5f,
+                                           (float)x0, (float)y0, (float)x1, (float)y1, radius);
+                if (cov > 0) Blend(x, y, c, static_cast<uint8_t>(cov * 255 + 0.5f));
+            }
+        }
+    }
+};
+
+Canvas g_canvas;
+
+// ---------------------------------------------------------------------------
+// Blur (aurora atrás do vidro)
+// ---------------------------------------------------------------------------
+void Blur1D(const uint32_t* src, uint32_t* dst, int n, int radius) {
+    if (radius < 1 || n <= 0) return;
+    const long d = radius * 2 + 1;
+    long a = 0, rr = 0, gg = 0, bb = 0;
+    for (int i = -radius; i <= radius; ++i) {
+        const uint32_t c = src[std::clamp(i, 0, n - 1)];
+        a += (c >> 24) & 255;
+        rr += (c >> 16) & 255;
+        gg += (c >> 8) & 255;
+        bb += c & 255;
+    }
+    for (int i = 0; i < n; ++i) {
+        dst[i] = (static_cast<uint32_t>(a / d) << 24) |
+                 (static_cast<uint32_t>(rr / d) << 16) |
+                 (static_cast<uint32_t>(gg / d) << 8) |
+                 static_cast<uint32_t>(bb / d);
+        const uint32_t add = src[std::min(i + radius + 1, n - 1)];
+        const uint32_t sub = src[std::max(i - radius, 0)];
+        a += static_cast<long>((add >> 24) & 255) - ((sub >> 24) & 255);
+        rr += static_cast<long>((add >> 16) & 255) - ((sub >> 16) & 255);
+        gg += static_cast<long>((add >> 8) & 255) - ((sub >> 8) & 255);
+        bb += static_cast<long>(add & 255) - (sub & 255);
+    }
+}
+
+void BlurARGB(std::vector<uint32_t>& px, int w, int h, int radius) {
+    if (radius < 1) return;
+    std::vector<uint32_t> tmp(px.size());
+    std::vector<uint32_t> line(static_cast<size_t>(std::max(w, h)));
+    std::vector<uint32_t> lineOut(line.size());
+    for (int pass = 0; pass < 3; ++pass) {
+        for (int y = 0; y < h; ++y) {
+            Blur1D(&px[static_cast<size_t>(y) * w], &tmp[static_cast<size_t>(y) * w], w, radius);
+        }
+        for (int x = 0; x < w; ++x) {
+            for (int y = 0; y < h; ++y) line[y] = tmp[static_cast<size_t>(y) * w + x];
+            Blur1D(line.data(), lineOut.data(), h, radius);
+            for (int y = 0; y < h; ++y) tmp[static_cast<size_t>(y) * w + x] = lineOut[y];
+        }
+        px.swap(tmp);
+    }
+}
+
+void DrawAurora(Canvas& c, const SDL_Rect& area) {
+    const int aw = std::max(2, area.w / 4);
+    const int ah = std::max(2, area.h / 4);
+    std::vector<uint32_t> aur(static_cast<size_t>(aw) * ah, 0xFF000000);
+
+    auto add = [](uint32_t& p, int shift, uint32_t v, float k) {
+        const int cur = (p >> shift) & 255;
+        const int nv = std::min(255, cur + static_cast<int>(v * k));
+        p = (p & ~(255u << shift)) | (static_cast<uint32_t>(nv) << shift);
+    };
+    auto blob = [&](float bx, float by, float brx, float bry, uint32_t color) {
+        for (int y = 0; y < ah; ++y) {
+            for (int x = 0; x < aw; ++x) {
+                const float dx = (x - bx) / brx;
+                const float dy = (y - by) / bry;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 >= 1.0f) continue;
+                const float fall = (1.0f - d2) * (1.0f - d2) * 0.65f;
+                uint32_t& p = aur[static_cast<size_t>(y) * aw + x];
+                add(p, 16, (color >> 16) & 255, fall);
+                add(p, 8, (color >> 8) & 255, fall);
+                add(p, 0, color & 255, fall);
+            }
+        }
+    };
+    blob(aw * 0.18f, ah * 0.5f, aw * 0.55f, ah * 1.5f, kAccentA);
+    blob(aw * 0.85f, ah * 0.2f, aw * 0.60f, ah * 1.3f, kAccentB);
+
+    BlurARGB(aur, aw, ah, 5);
+
+    for (int y = area.y; y < area.y + area.h; ++y) {
+        for (int x = area.x; x < area.x + area.w; ++x) {
+            const float fx = (x - area.x) * (aw - 1) / static_cast<float>(std::max(1, area.w - 1));
+            const float fy = (y - area.y) * (ah - 1) / static_cast<float>(std::max(1, area.h - 1));
+            const int ix = static_cast<int>(fx), iy = static_cast<int>(fy);
+            const int ix1 = std::min(ix + 1, aw - 1), iy1 = std::min(iy + 1, ah - 1);
+            const float tx = fx - ix, ty = fy - iy;
+            const uint32_t p00 = aur[static_cast<size_t>(iy) * aw + ix];
+            const uint32_t p10 = aur[static_cast<size_t>(iy) * aw + ix1];
+            const uint32_t p01 = aur[static_cast<size_t>(iy1) * aw + ix];
+            const uint32_t p11 = aur[static_cast<size_t>(iy1) * aw + ix1];
+            const uint32_t top = LerpColor(p00, p10, tx);
+            const uint32_t bot = LerpColor(p01, p11, tx);
+            c.Blend(x, y, 0x66000000 | (LerpColor(top, bot, ty) & 0xFFFFFF));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Texto
+// ---------------------------------------------------------------------------
+void DrawText(Canvas& c, TTF_Font* font, const std::string& text, int x, int y,
+              uint32_t color, bool rightAlign = false) {
+    if (!font || text.empty()) return;
+    const SDL_Color col = { static_cast<Uint8>(color >> 16), static_cast<Uint8>(color >> 8),
+                            static_cast<Uint8>(color), 255 };
+    SDL_Surface* surf = TTF_RenderUTF8_Blended(font, text.c_str(), col);
+    if (!surf) return;
+    SDL_Surface* conv = SDL_ConvertSurfaceFormat(surf, SDL_PIXELFORMAT_ARGB8888, 0);
+    SDL_FreeSurface(surf);
+    if (!conv) return;
+
+    const int ox = rightAlign ? x - conv->w : x;
+    SDL_LockSurface(conv);
+    const auto* pixels = static_cast<const uint32_t*>(conv->pixels);
+    const int pitch = conv->pitch / 4;
+    for (int yy = 0; yy < conv->h; ++yy) {
+        for (int xx = 0; xx < conv->w; ++xx) {
+            const uint32_t src = pixels[yy * pitch + xx];
+            const uint32_t a = src >> 24;
+            if (a) c.Blend(ox + xx, y + yy, (a << 24) | (src & 0xFFFFFF));
+        }
+    }
+    SDL_UnlockSurface(conv);
+    SDL_FreeSurface(conv);
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+bool PtIn(const SDL_Rect& r, int x, int y) {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+void LayoutUi(int w, int h) {
+    UiLayout L;
+    L.visible = !g_fullscreen;
+
+    SDL_Rect video{ 0, 0, w, h };
+    if (!g_fullscreen) {
+        L.bar = { kMargin, h - kMargin - kBarHeight, w - kMargin * 2, kBarHeight };
+        video = { kMargin, kMargin, w - kMargin * 2, L.bar.y - 8 - kMargin };
+
+        const int pad = 18;
+        const int cy = L.bar.y + L.bar.h - 34;
+
+        L.play = { L.bar.x + pad, cy - 22, 44, 44 };
+
+        int x = L.bar.x + L.bar.w - pad;
+        auto nextBtn = [&](SDL_Rect& r) {
+            r = { x - 26, cy - 13, 26, 26 };
+            x -= 26 + 14;
+        };
+        nextBtn(L.close);
+        nextBtn(L.fullscreen);
+        nextBtn(L.open);
+
+        L.volume = { x - 84, cy - 3, 84, 6 };
+        x -= 84 + 12;
+
+        L.seek = { L.play.x + L.play.w + 18, cy - 3, x - 14, 6 };
+    }
+
+    g_layout = L;
+    g_x11.x = video.x;
+    g_x11.y = video.y;
+    g_x11.w = std::max(1, video.w);
+    g_x11.h = std::max(1, video.h);
+    if (g_x11.child) {
+        XMoveResizeWindow(g_x11.display, g_x11.child, g_x11.x, g_x11.y,
+                          static_cast<unsigned>(g_x11.w), static_cast<unsigned>(g_x11.h));
+        XFlush(g_x11.display);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ações
+// ---------------------------------------------------------------------------
+void TogglePlay() {
+    if (!g_player) return;
+    if (g_player->IsPlaying()) g_player->Pause();
+    else g_player->Play();
+}
+
+void OpenFile(const std::string& path) {
+    if (!g_player || path.empty()) return;
+    if (!g_player->Open(Utf8ToWide(path))) {
+        std::fprintf(stderr, "não consegui abrir: %s\n", path.c_str());
+        return;
+    }
+    g_filePath = path;
+    const size_t slash = path.find_last_of('/');
+    g_fileName = slash == std::string::npos ? path : path.substr(slash + 1);
+}
+
+void OpenFileDialog() {
+    // tenta zenity (GNOME) e kdialog (KDE)
+    FILE* f = popen("zenity --file-selection --title='Abrir video' 2>/dev/null", "r");
+    std::string path;
+    if (f) {
+        char buf[4096] = {};
+        while (fgets(buf, sizeof(buf), f)) path += buf;
+        pclose(f);
+    }
+    if (path.empty()) {
+        f = popen("kdialog --getopenfilename . 2>/dev/null", "r");
+        if (f) {
+            char buf[4096] = {};
+            while (fgets(buf, sizeof(buf), f)) path += buf;
+            pclose(f);
+        }
+    }
+    while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) path.pop_back();
+    if (!path.empty()) OpenFile(path);
+}
+
+void ToggleFullscreen() {
+    g_fullscreen = !g_fullscreen;
+    SDL_SetWindowFullscreen(g_window, g_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    int w = 0, h = 0;
+    SDL_GetWindowSize(g_window, &w, &h);
+    LayoutUi(w, h);
+}
+
+void SeekToX(int x) {
+    if (!g_player || g_layout.seek.w <= 0) return;
+    const double dur = g_player->Duration();
+    if (dur <= 0) return;
+    const double frac = std::clamp(static_cast<double>(x - g_layout.seek.x) / g_layout.seek.w, 0.0, 1.0);
+    g_player->SeekTo(frac * dur);
+}
+
+float VolumeAt(int x) {
+    if (g_layout.volume.w <= 0) return 1.0f;
+    return static_cast<float>(
+        std::clamp(static_cast<double>(x - g_layout.volume.x) / g_layout.volume.w, 0.0, 1.0));
+}
+
+Hit HitTestControls(int x, int y) {
+    if (!g_layout.visible) return Hit::Nothing;
+    if (PtIn(g_layout.play, x, y)) return Hit::Play;
+    if (PtIn(g_layout.open, x, y)) return Hit::Open;
+    if (PtIn(g_layout.fullscreen, x, y)) return Hit::Fullscreen;
+    if (PtIn(g_layout.close, x, y)) return Hit::Close;
+    SDL_Rect s = g_layout.seek;
+    s.y -= 8;
+    s.h += 16;
+    if (PtIn(s, x, y)) return Hit::Seek;
+    SDL_Rect v = g_layout.volume;
+    v.y -= 8;
+    v.h += 16;
+    if (PtIn(v, x, y)) return Hit::Volume;
+    return Hit::Nothing;
+}
+
+void DoAction(Hit h) {
+    switch (h) {
+    case Hit::Play: TogglePlay(); break;
+    case Hit::Open: OpenFileDialog(); break;
+    case Hit::Fullscreen: ToggleFullscreen(); break;
+    case Hit::Close: SDL_Event q; q.type = SDL_QUIT; SDL_PushEvent(&q); break;
+    default: break;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Desenho da barra
+// ---------------------------------------------------------------------------
+void DrawGlassPill(Canvas& c, const SDL_Rect& r, float radius, float frac) {
+    if (frac > 0.001f) {
+        const int filled = static_cast<int>(r.w * frac + 0.5f);
+        for (int y = r.y; y < r.y + r.h; ++y) {
+            const float t = static_cast<float>(y - r.y) / std::max(1, r.h);
+            const uint32_t col = LerpColor(kAccentA, kAccentB, t);
+            for (int x = r.x; x < r.x + filled; ++x) {
+                const float cov = Canvas::RoundCov(x + 0.5f, y + 0.5f, (float)r.x, (float)r.y,
+                                                   (float)(r.x + r.w), (float)(r.y + r.h), radius);
+                if (cov > 0) c.Blend(x, y, col, static_cast<uint8_t>(cov * 200.0f));
+            }
+        }
+    }
+    c.VGradRound(r.x, r.y, r.x + r.w, r.y + r.h, radius, 0x3CFFFFFF, 0x16FFFFFF);
+    // aro
+    for (int y = r.y; y < r.y + r.h; ++y) {
+        for (int x = r.x; x < r.x + r.w; ++x) {
+            const float cov = Canvas::RoundCov(x + 0.5f, y + 0.5f, (float)r.x, (float)r.y,
+                                               (float)(r.x + r.w), (float)(r.y + r.h), radius);
+            const float inner = Canvas::RoundCov(x + 0.5f, y + 0.5f, r.x + 1.0f, r.y + 1.0f,
+                                                 r.x + r.w - 1.0f, r.y + r.h - 1.0f,
+                                                 std::max(0.0f, radius - 1.0f));
+            const float ring = std::max(0.0f, cov - inner);
+            if (ring > 0) c.Blend(x, y, kBorder, static_cast<uint8_t>(std::clamp(ring, 0.0f, 1.0f) * 255));
+        }
+    }
+}
+
+void DrawGlassKnob(Canvas& c, float cx, float cy, float d) {
+    const SDL_Rect r{ static_cast<int>(cx - d / 2), static_cast<int>(cy - d / 2),
+                      static_cast<int>(d), static_cast<int>(d) };
+    c.VGradRound(r.x, r.y, r.x + r.w, r.y + r.h, d / 2, 0xFFFFFFFF, 0xE0D2D8ED);
+}
+
+void DrawPlayButton(Canvas& c, const SDL_Rect& r, bool playing, bool hover) {
+    const float d = static_cast<float>(r.h);
+    const float cx = r.x + d / 2;
+    const float cy = r.y + d / 2;
+
+    // halo
+    for (int i = 8; i >= 1; --i) {
+        const float rad = d / 2 + static_cast<float>(i) * 1.6f;
+        const uint8_t a = static_cast<uint8_t>((hover ? 16 : 8) * (9 - i) / 8.0f);
+        for (int y = static_cast<int>(cy - rad); y <= static_cast<int>(cy + rad); ++y) {
+            for (int x = static_cast<int>(cx - rad); x <= static_cast<int>(cx + rad); ++x) {
+                const float dx = x - cx, dy = y - cy;
+                const float dist = std::sqrt(dx * dx + dy * dy);
+                if (dist <= rad) c.Blend(x, y, (static_cast<uint32_t>(a) << 24) | 0x8B5CF6);
+            }
+        }
+    }
+
+    // corpo de vidro
+    const int x0 = r.x, y0 = r.y, x1 = r.x + r.h, y1 = r.y + r.h;
+    c.VGradRound(x0, y0, x1, y1, d / 2,
+                 hover ? 0x64FFFFFF : 0x4AFFFFFF,
+                 hover ? 0x24FFFFFF : 0x18FFFFFF);
+    // tinta de acento
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            const float dx = (x - cx) / (d / 2), dy = (y - cy) / (d / 2);
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            if (dist > 1.0f) continue;
+            const float k = (1.0f - dist) * 0.35f;
+            c.Blend(x, y, (static_cast<uint32_t>(80 * k) << 24) | 0x8B5CF6);
+        }
+    }
+    // aro superior
+    for (int x = x0; x < x1; ++x) {
+        for (int y = y0; y < y0 + 2; ++y) {
+            const float cov = Canvas::RoundCov(x + 0.5f, y + 0.5f, (float)x0, (float)y0, (float)x1, (float)y1, d / 2);
+            if (cov > 0) c.Blend(x, y, 0x8CFFFFFF, static_cast<uint8_t>(cov * 120));
+        }
+    }
+
+    // ícone
+    if (playing) {
+        const int bw = std::max(3, static_cast<int>(d * 0.12f));
+        const int bh = static_cast<int>(d * 0.42f);
+        c.FillRound(static_cast<int>(cx - bw * 2), static_cast<int>(cy - bh / 2),
+                    static_cast<int>(cx - bw), static_cast<int>(cy + bh / 2), 2.0f, 0xFFFFFFFF);
+        c.FillRound(static_cast<int>(cx + bw), static_cast<int>(cy - bh / 2),
+                    static_cast<int>(cx + bw * 2), static_cast<int>(cy + bh / 2), 2.0f, 0xFFFFFFFF);
+    } else {
+        const float t = d * 0.21f;
+        const int px0 = static_cast<int>(cx - t * 0.45f);
+        const int px1 = static_cast<int>(cx + t * 0.9f);
+        const int pyTop = static_cast<int>(cy - t);
+        const int pyBot = static_cast<int>(cy + t);
+        for (int y = pyTop; y < pyBot; ++y) {
+            const float tt = (y - pyTop) / static_cast<float>(std::max(1, pyBot - 1 - pyTop));
+            const float right = px0 + (1.0f - std::abs(tt * 2.0f - 1.0f)) * (px1 - px0);
+            for (int x = px0; x <= static_cast<int>(right); ++x) c.Blend(x, y, 0xFFFFFFFF);
+        }
+    }
+}
+
+enum class IconKind { Open, Fullscreen, Close };
+
+void DrawIconButton(Canvas& c, const SDL_Rect& r, IconKind kind, bool hover) {
+    if (hover) c.FillRound(r.x, r.y, r.x + r.w, r.y + r.h, 8.0f, 0x24FFFFFF);
+
+    const uint32_t col = hover ? 0xFFFFFFFF : kIconColor;
+    const int cx = r.x + r.w / 2;
+    const int cy = r.y + r.h / 2;
+    const int s = 5;
+
+    auto line = [&](int x0, int y0, int x1, int y1) {
+        const int steps = std::max(std::abs(x1 - x0), std::abs(y1 - y0));
+        for (int i = 0; i <= steps; ++i) {
+            const float t = steps ? static_cast<float>(i) / steps : 0.0f;
+            const int x = static_cast<int>(x0 + (x1 - x0) * t + 0.5f);
+            const int y = static_cast<int>(y0 + (y1 - y0) * t + 0.5f);
+            c.Blend(x, y, col);
+            c.Blend(x + 1, y, col, 90);
+            c.Blend(x, y + 1, col, 90);
+        }
+    };
+
+    switch (kind) {
+    case IconKind::Close:
+        line(cx - s, cy - s, cx + s, cy + s);
+        line(cx + s, cy - s, cx - s, cy + s);
+        break;
+    case IconKind::Fullscreen:
+        line(cx - s, cy - s + 3, cx - s, cy - s);
+        line(cx - s, cy - s, cx - s + 3, cy - s);
+        line(cx + s - 3, cy - s, cx + s, cy - s);
+        line(cx + s, cy - s, cx + s, cy - s + 3);
+        line(cx - s, cy + s - 3, cx - s, cy + s);
+        line(cx - s, cy + s, cx - s + 3, cy + s);
+        line(cx + s - 3, cy + s, cx + s, cy + s);
+        line(cx + s, cy + s, cx + s, cy + s - 3);
+        break;
+    case IconKind::Open:
+        line(cx - s, cy - 2, cx + s, cy - 2);
+        line(cx - s, cy - 2, cx - s, cy + s);
+        line(cx - s, cy + s, cx + s, cy + s);
+        line(cx + s, cy + s, cx + s, cy - 2);
+        line(cx - s, cy - 2, cx - s + 3, cy - s);
+        line(cx - s + 3, cy - s, cx + 1, cy - s);
+        line(cx + 1, cy - s, cx + 3, cy - 2);
+        break;
+    }
+}
+
+void DrawSpeaker(Canvas& c, int cx, int cy, float vol, bool muted) {
+    for (int y = -3; y <= 3; ++y) {
+        for (int x = -6; x <= -2; ++x) c.Blend(cx + x, cy + y, kIconColor);
+    }
+    for (int y = -7; y <= 7; ++y) {
+        const int half = std::max(0, 7 - std::abs(y));
+        for (int x = -2; x <= 3; ++x) {
+            if (x <= half) c.Blend(cx + x, cy + y, kIconColor);
+        }
+    }
+    if (muted) {
+        for (int i = -3; i <= 3; ++i) {
+            c.Blend(cx + 6 + i, cy - 3 + i, 0xFFFFFFFF);
+            c.Blend(cx + 6 + i, cy + 3 - i, 0xFFFFFFFF);
+        }
+    } else if (vol > 0.02f) {
+        for (int i = 0; i < 8; ++i) {
+            const float t = i / 7.0f;
+            const int x = cx + 5 + i / 2;
+            const int yd = static_cast<int>(3 + t * 4);
+            c.Blend(x, cy - yd, kIconColor, 160);
+            c.Blend(x, cy + yd, kIconColor, 160);
+        }
+    }
+}
+
+void DrawBar(Canvas& c) {
+    const SDL_Rect b = g_layout.bar;
+
+    // sombra
+    c.FillRound(b.x - 4, b.y - 2, b.x + b.w + 4, b.y + b.h + 6, kBarRadius + 4, 0x1A000000);
+    c.FillRound(b.x - 2, b.y - 1, b.x + b.w + 2, b.y + b.h + 4, kBarRadius + 2, 0x22000000);
+
+    // aurora + vidro
+    DrawAurora(c, b);
+    c.VGradRound(b.x, b.y, b.x + b.w, b.y + b.h, kBarRadius, kPanelTop, kPanelBottom);
+
+    // aro
+    for (int y = b.y; y < b.y + b.h; ++y) {
+        for (int x = b.x; x < b.x + b.w; ++x) {
+            const float cov = Canvas::RoundCov(x + 0.5f, y + 0.5f, (float)b.x, (float)b.y,
+                                               (float)(b.x + b.w), (float)(b.y + b.h), kBarRadius);
+            const float inner = Canvas::RoundCov(x + 0.5f, y + 0.5f, b.x + 1.0f, b.y + 1.0f,
+                                                 b.x + b.w - 1.0f, b.y + b.h - 1.0f, kBarRadius - 1.0f);
+            const float ring = std::max(0.0f, cov - inner);
+            if (ring > 0) c.Blend(x, y, kBorder, static_cast<uint8_t>(std::clamp(ring, 0.0f, 1.0f) * 255));
+        }
+    }
+
+    // título
+    const std::string title = g_fileName.empty() ? "Nenhum vídeo aberto" : g_fileName;
+    DrawText(c, g_fontBold, title, b.x + 20, b.y + 10, kTextColor);
+
+    // tempo
+    if (g_player) {
+        const std::string t = FormatTime(g_player->Position()) + " / " + FormatTime(g_player->Duration());
+        DrawText(c, g_fontSmall, t, b.x + b.w - 20, b.y + 12, kMutedColor, true);
+    }
+
+    DrawPlayButton(c, g_layout.play, g_player && g_player->IsPlaying(), g_hover == Hit::Play);
+
+    // seek
+    {
+        const double pos = g_player ? g_player->Position() : 0.0;
+        const double dur = g_player ? g_player->Duration() : 0.0;
+        const float frac = dur > 0 ? static_cast<float>(std::clamp(pos / dur, 0.0, 1.0)) : 0.0f;
+        DrawGlassPill(c, g_layout.seek, 3.0f, frac);
+        if (g_hover == Hit::Seek || g_dragSeek) {
+            DrawGlassKnob(c, g_layout.seek.x + g_layout.seek.w * frac,
+                          g_layout.seek.y + g_layout.seek.h / 2.0f, 12.0f);
+        }
+    }
+
+    // volume
+    {
+        const float vol = g_player ? g_player->Volume() : 1.0f;
+        const bool muted = g_player && g_player->Mute();
+        DrawSpeaker(c, g_layout.volume.x - 16, g_layout.volume.y + g_layout.volume.h / 2, vol, muted);
+        DrawGlassPill(c, g_layout.volume, 3.0f, vol);
+        if (g_hover == Hit::Volume || g_dragVolume) {
+            DrawGlassKnob(c, g_layout.volume.x + g_layout.volume.w * vol,
+                          g_layout.volume.y + g_layout.volume.h / 2.0f, 12.0f);
+        }
+    }
+
+    DrawIconButton(c, g_layout.open, IconKind::Open, g_hover == Hit::Open);
+    DrawIconButton(c, g_layout.fullscreen, IconKind::Fullscreen, g_hover == Hit::Fullscreen);
+    DrawIconButton(c, g_layout.close, IconKind::Close, g_hover == Hit::Close);
+}
+
+// ---------------------------------------------------------------------------
+// Redesenho + upload
+// ---------------------------------------------------------------------------
+void EnsureTexture() {
+    if (g_texture) SDL_DestroyTexture(g_texture);
+    g_texture = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888,
+                                 SDL_TEXTUREACCESS_STREAMING, g_winW, g_winH);
+}
+
+void Redraw() {
+    g_canvas.Resize(g_winW, g_winH);
+    g_canvas.Clear(kWindowBg);
+    if (g_layout.visible) DrawBar(g_canvas);
+
+    SDL_UpdateTexture(g_texture, nullptr, g_canvas.px.data(), g_canvas.w * 4);
+    SDL_RenderClear(g_renderer);
+    SDL_RenderCopy(g_renderer, g_texture, nullptr, nullptr);
+    SDL_RenderPresent(g_renderer);
+
+    // diagnóstico: VIDEO_PLAYER_DUMP=/caminho.bmp salva o primeiro frame
+    if (const char* dump = std::getenv("VIDEO_PLAYER_DUMP")) {
+        static bool saved = false;
+        if (!saved) {
+            saved = true;
+            if (SDL_Surface* surf = SDL_CreateRGBSurfaceWithFormatFrom(
+                    g_canvas.px.data(), g_canvas.w, g_canvas.h, 32, g_canvas.w * 4,
+                    SDL_PIXELFORMAT_ARGB8888)) {
+                SDL_SaveBMP(surf, dump);
+                SDL_FreeSurface(surf);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Janela X11 do vídeo
+// ---------------------------------------------------------------------------
+bool CreateVideoWindow(SDL_Window* win) {
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(win, &info) || info.subsystem != SDL_SYSWM_X11) {
+        std::fprintf(stderr, "X11 indisponível - vídeo abrirá em janela separada\n");
+        return false;
+    }
+    g_x11.display = info.info.x11.display;
+    g_x11.parent = info.info.x11.window;
+    g_x11.child = XCreateSimpleWindow(g_x11.display, g_x11.parent, g_x11.x, g_x11.y,
+                                     static_cast<unsigned>(g_x11.w), static_cast<unsigned>(g_x11.h),
+                                     0, 0, 0);
+    XMapWindow(g_x11.display, g_x11.child);
+    XFlush(g_x11.display);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Backend
+// ---------------------------------------------------------------------------
+IVideoPlayer* CreateBackend() {
+    const auto xid = static_cast<uintptr_t>(g_x11.child);
+    void* window = xid ? reinterpret_cast<void*>(xid) : nullptr;
+#ifdef HAVE_VLC
+    if (IVideoPlayer* p = CreateVLCPlayer(window)) return p;
+#endif
+#ifdef HAVE_FFMPEG
+    if (IVideoPlayer* p = CreateFFmpegPlayer(window)) return p;
+#endif
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Teclado
+// ---------------------------------------------------------------------------
+void HandleKey(SDL_Keycode key) {
+    switch (key) {
+    case SDLK_SPACE: TogglePlay(); break;
+    case SDLK_LEFT: if (g_player) g_player->SeekTo(g_player->Position() - 5.0); break;
+    case SDLK_RIGHT: if (g_player) g_player->SeekTo(g_player->Position() + 5.0); break;
+    case SDLK_HOME: if (g_player) g_player->SeekTo(0.0); break;
+    case SDLK_UP: if (g_player) g_player->SetVolume(g_player->Volume() + 0.1f); break;
+    case SDLK_DOWN: if (g_player) g_player->SetVolume(g_player->Volume() - 0.1f); break;
+    case SDLK_m: if (g_player) g_player->SetMute(!g_player->Mute()); break;
+    case SDLK_o: OpenFileDialog(); break;
+    case SDLK_f:
+    case SDLK_F11: ToggleFullscreen(); break;
+    case SDLK_ESCAPE:
+        if (g_fullscreen) ToggleFullscreen();
+        else { SDL_Event q; q.type = SDL_QUIT; SDL_PushEvent(&q); }
+        break;
+    default: break;
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+int main(int argc, char* argv[]) {
+    if (!getenv("SDL_VIDEODRIVER")) setenv("SDL_VIDEODRIVER", "x11", 0);
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_TIMER) != 0) {
+        std::fprintf(stderr, "SDL_Init falhou: %s\n", SDL_GetError());
+        return 1;
+    }
+    if (TTF_Init() != 0) {
+        std::fprintf(stderr, "TTF_Init falhou: %s\n", TTF_GetError());
+    }
+    InitFonts();
+
+    g_window = SDL_CreateWindow("Video Player",
+                               SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                               g_winW, g_winH,
+                               SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN);
+    if (!g_window) {
+        std::fprintf(stderr, "CreateWindow falhou: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_ACCELERATED);
+    if (!g_renderer) g_renderer = SDL_CreateRenderer(g_window, -1, SDL_RENDERER_SOFTWARE);
+    if (!g_renderer) {
+        std::fprintf(stderr, "CreateRenderer falhou: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_SetRenderDrawColor(g_renderer, 12, 12, 16, 255);
+
+    SDL_GetWindowSize(g_window, &g_winW, &g_winH);
+    LayoutUi(g_winW, g_winH);
+    CreateVideoWindow(g_window);
+    LayoutUi(g_winW, g_winH);
+    EnsureTexture();
+
+    g_player = CreateBackend();
+    if (!g_player) {
+        std::fprintf(stderr, "Nenhum backend disponível\n");
+        SDL_DestroyWindow(g_window);
+        SDL_Quit();
+        return 1;
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i][0] != '-') {
+            OpenFile(argv[i]);
+            break;
+        }
+    }
+
+    bool running = true;
+    bool dirty = true;
+    Uint32 lastProgress = SDL_GetTicks();
+    while (running) {
+        SDL_Event e;
+        const int has = SDL_WaitEventTimeout(&e, 10);
+        if (has) {
+            switch (e.type) {
+            case SDL_QUIT:
+                running = false;
+                break;
+            case SDL_WINDOWEVENT:
+                if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                    e.window.event == SDL_WINDOWEVENT_EXPOSED) {
+                    SDL_GetWindowSize(g_window, &g_winW, &g_winH);
+                    LayoutUi(g_winW, g_winH);
+                    EnsureTexture();
+                    dirty = true;
+                }
+                break;
+            case SDL_KEYDOWN:
+                HandleKey(e.key.keysym.sym);
+                dirty = true;
+                break;
+            case SDL_MOUSEMOTION:
+                if (g_dragSeek) {
+                    SeekToX(e.motion.x);
+                    dirty = true;
+                } else if (g_dragVolume) {
+                    if (g_player) g_player->SetVolume(VolumeAt(e.motion.x));
+                    dirty = true;
+                } else {
+                    const Hit h = HitTestControls(e.motion.x, e.motion.y);
+                    if (h != g_hover) {
+                        g_hover = h;
+                        dirty = true;
+                    }
+                }
+                break;
+            case SDL_MOUSEBUTTONDOWN:
+                if (e.button.button == SDL_BUTTON_LEFT) {
+                    const Hit h = HitTestControls(e.button.x, e.button.y);
+                    if (h == Hit::Seek) {
+                        g_dragSeek = true;
+                        SeekToX(e.button.x);
+                    } else if (h == Hit::Volume) {
+                        g_dragVolume = true;
+                        if (g_player) g_player->SetVolume(VolumeAt(e.button.x));
+                    } else if (h != Hit::Nothing) {
+                        DoAction(h);
+                    }
+                    dirty = true;
+                }
+                break;
+            case SDL_MOUSEBUTTONUP:
+                g_dragSeek = false;
+                g_dragVolume = false;
+                dirty = true;
+                break;
+            case SDL_MOUSEWHEEL:
+                if (g_player) {
+                    g_player->SetVolume(g_player->Volume() + (e.wheel.y > 0 ? 0.05f : -0.05f));
+                    dirty = true;
+                }
+                break;
+            case SDL_DROPFILE:
+                OpenFile(e.drop.file);
+                SDL_free(e.drop.file);
+                dirty = true;
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (g_player) g_player->Render();
+
+        const Uint32 now = SDL_GetTicks();
+        if (g_player && g_player->IsPlaying() && now - lastProgress >= 100) {
+            lastProgress = now;
+            dirty = true;
+        }
+        if (dirty) {
+            Redraw();
+            dirty = false;
+        }
+    }
+
+    delete g_player;
+    g_player = nullptr;
+
+    if (g_x11.child) XDestroyWindow(g_x11.display, g_x11.child);
+    if (g_texture) SDL_DestroyTexture(g_texture);
+    if (g_renderer) SDL_DestroyRenderer(g_renderer);
+    if (g_window) SDL_DestroyWindow(g_window);
+    if (g_font) TTF_CloseFont(g_font);
+    if (g_fontBold) TTF_CloseFont(g_fontBold);
+    if (g_fontSmall) TTF_CloseFont(g_fontSmall);
+    TTF_Quit();
+    SDL_Quit();
+    return 0;
+}

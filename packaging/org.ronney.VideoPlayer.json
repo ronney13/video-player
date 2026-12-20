@@ -1,0 +1,87 @@
+{
+  "app-id": "org.ronney.VideoPlayer",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "24.08",
+  "sdk": "org.freedesktop.Sdk",
+  "command": "video_player",
+  "finish-args": [
+    "--share=network",
+    "--socket=x11",
+    "--socket=wayland",
+    "--socket=pulseaudio",
+    "--device=dri",
+    "--filesystem=home"
+  ],
+  "modules": [
+    {
+      "name": "SDL2",
+      "buildsystem": "cmake",
+      "config-opts": [
+        "-DSDL_SHARED=ON",
+        "-DSDL_STATIC=OFF",
+        "-DSDL_TEST=OFF"
+      ],
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/libsdl-org/SDL.git",
+          "tag": "release-2.32.10"
+        }
+      ]
+    },
+    {
+      "name": "SDL2_ttf",
+      "buildsystem": "cmake",
+      "config-opts": [
+        "-DSDL2TTF_SAMPLES=OFF"
+      ],
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/libsdl-org/SDL_ttf.git",
+          "tag": "release-2.22.0"
+        }
+      ]
+    },
+    {
+      "name": "ffmpeg",
+      "config-opts": [
+        "--disable-doc",
+        "--disable-programs",
+        "--disable-static",
+        "--enable-shared",
+        "--enable-gpl"
+      ],
+      "sources": [
+        {
+          "type": "git",
+          "url": "https://github.com/FFmpeg/FFmpeg.git",
+          "tag": "n7.1"
+        }
+      ]
+    },
+    {
+      "name": "video-player",
+      "buildsystem": "cmake",
+      "builddir": true,
+      "config-opts": [
+        "-DCMAKE_BUILD_TYPE=Release"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "..",
+          "skip": [
+            "build",
+            "build-linux",
+            "dist",
+            "dist-linux",
+            "vendor",
+            "update-server/files",
+            ".git"
+          ]
+        }
+      ]
+    }
+  ]
+}
