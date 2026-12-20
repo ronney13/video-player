@@ -910,59 +910,76 @@ void DrawAurora(Graphics& g, const RECT& area, bool card) {
     const int w = std::max(2, RectWidth(area) / scale);
     const int h = std::max(2, RectHeight(area) / scale);
 
-    Bitmap soft(w, h, PixelFormat32bppARGB);
-    {
-        Graphics gb(&soft);
-        gb.SetSmoothingMode(SmoothingModeAntiAlias);
-        gb.Clear(Color(0, 0, 0, 0));
+    // cache: a aurora só depende do tamanho e do tema
+    // (o ponteiro vaza no exit de propósito: destrutor estático após GdiplusShutdown crasha)
+    static Bitmap* cached = nullptr;
+    static int cachedW = 0;
+    static int cachedH = 0;
+    static bool cachedLight = false;
+    static bool cachedCard = false;
 
-        const BYTE glow = g_theme.light ? 90 : 130;
-        auto blob = [&](float cx, float cy, float rx, float ry, Color center) {
-            GraphicsPath path;
-            path.AddEllipse(cx - rx, cy - ry, rx * 2, ry * 2);
-            PathGradientBrush pb(&path);
-            pb.SetCenterColor(center);
-            const Color surround[] = { Color(0, center.GetR(), center.GetG(), center.GetB()) };
-            int count = 1;
-            pb.SetSurroundColors(surround, &count);
-            pb.SetCenterPoint(PointF(cx, cy));
-            gb.FillPath(&pb, &path);
-        };
+    if (!cached || cachedW != w || cachedH != h || cachedLight != g_theme.light ||
+        cachedCard != card) {
+        delete cached;
+        cached = new Bitmap(w, h, PixelFormat32bppARGB);
+        cachedW = w;
+        cachedH = h;
+        cachedLight = g_theme.light;
+        cachedCard = card;
 
-        blob(w * 0.18f, h * 0.5f, w * 0.45f, h * 1.4f, Color(glow, 139, 92, 246));
-        blob(w * 0.85f, h * 0.2f, w * 0.50f, h * 1.2f,
-             Color(static_cast<BYTE>(glow * 0.8f), 34, 211, 238));
-        if (!card) {
-            blob(w * 0.55f, h * 1.1f, w * 0.35f, static_cast<float>(h),
-                 Color(static_cast<BYTE>(glow * 0.5f), 79, 70, 229));
+        {
+            Graphics gb(cached);
+            gb.SetSmoothingMode(SmoothingModeAntiAlias);
+            gb.Clear(Color(0, 0, 0, 0));
+
+            const BYTE glow = g_theme.light ? 90 : 130;
+            auto blob = [&](float cx, float cy, float rx, float ry, Color center) {
+                GraphicsPath path;
+                path.AddEllipse(cx - rx, cy - ry, rx * 2, ry * 2);
+                PathGradientBrush pb(&path);
+                pb.SetCenterColor(center);
+                const Color surround[] = { Color(0, center.GetR(), center.GetG(), center.GetB()) };
+                int count = 1;
+                pb.SetSurroundColors(surround, &count);
+                pb.SetCenterPoint(PointF(cx, cy));
+                gb.FillPath(&pb, &path);
+            };
+
+            blob(w * 0.18f, h * 0.5f, w * 0.45f, h * 1.4f, Color(glow, 139, 92, 246));
+            blob(w * 0.85f, h * 0.2f, w * 0.50f, h * 1.2f,
+                 Color(static_cast<BYTE>(glow * 0.8f), 34, 211, 238));
+            if (!card) {
+                blob(w * 0.55f, h * 1.1f, w * 0.35f, static_cast<float>(h),
+                     Color(static_cast<BYTE>(glow * 0.5f), 79, 70, 229));
+            }
+        }
+
+        Rect lockRect(0, 0, w, h);
+        BitmapData bd{};
+        if (cached->LockBits(&lockRect,
+                             static_cast<ImageLockMode>(ImageLockModeRead | ImageLockModeWrite),
+                             PixelFormat32bppARGB, &bd) == Ok) {
+            std::vector<uint32_t> px(static_cast<size_t>(w) * h);
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(&px[static_cast<size_t>(y) * w],
+                            static_cast<uint8_t*>(bd.Scan0) + static_cast<size_t>(y) * bd.Stride,
+                            static_cast<size_t>(w) * 4);
+            }
+            BlurARGB(px, w, h, card ? 6 : 5);
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(static_cast<uint8_t*>(bd.Scan0) + static_cast<size_t>(y) * bd.Stride,
+                            &px[static_cast<size_t>(y) * w], static_cast<size_t>(w) * 4);
+            }
+            cached->UnlockBits(&bd);
         }
     }
-
-    Rect lockRect(0, 0, w, h);
-    BitmapData bd{};
-    if (soft.LockBits(&lockRect, static_cast<ImageLockMode>(ImageLockModeRead | ImageLockModeWrite),
-                      PixelFormat32bppARGB, &bd) != Ok) {
-        return;
-    }
-    std::vector<uint32_t> px(static_cast<size_t>(w) * h);
-    for (int y = 0; y < h; ++y) {
-        std::memcpy(&px[static_cast<size_t>(y) * w],
-                    static_cast<uint8_t*>(bd.Scan0) + static_cast<size_t>(y) * bd.Stride,
-                    static_cast<size_t>(w) * 4);
-    }
-    BlurARGB(px, w, h, card ? 6 : 5);
-    for (int y = 0; y < h; ++y) {
-        std::memcpy(static_cast<uint8_t*>(bd.Scan0) + static_cast<size_t>(y) * bd.Stride,
-                    &px[static_cast<size_t>(y) * w], static_cast<size_t>(w) * 4);
-    }
-    soft.UnlockBits(&bd);
 
     const GraphicsState state = g.Save();
     GraphicsPath clip;
     RoundRectPath(clip, area, card ? 20.0f : kBarRadius);
     g.SetClip(&clip);
     g.SetInterpolationMode(InterpolationModeHighQualityBilinear);
-    g.DrawImage(&soft, Rect(area.left, area.top, RectWidth(area), RectHeight(area)));
+    g.DrawImage(cached, Rect(area.left, area.top, RectWidth(area), RectHeight(area)));
     g.Restore(state);
 }
 

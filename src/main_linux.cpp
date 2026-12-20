@@ -284,32 +284,41 @@ void BlurARGB(std::vector<uint32_t>& px, int w, int h, int radius) {
 void DrawAurora(Canvas& c, const SDL_Rect& area) {
     const int aw = std::max(2, area.w / 4);
     const int ah = std::max(2, area.h / 4);
-    std::vector<uint32_t> aur(static_cast<size_t>(aw) * ah, 0xFF000000);
 
-    auto add = [](uint32_t& p, int shift, uint32_t v, float k) {
-        const int cur = (p >> shift) & 255;
-        const int nv = std::min(255, cur + static_cast<int>(v * k));
-        p = (p & ~(255u << shift)) | (static_cast<uint32_t>(nv) << shift);
-    };
-    auto blob = [&](float bx, float by, float brx, float bry, uint32_t color) {
-        for (int y = 0; y < ah; ++y) {
-            for (int x = 0; x < aw; ++x) {
-                const float dx = (x - bx) / brx;
-                const float dy = (y - by) / bry;
-                const float d2 = dx * dx + dy * dy;
-                if (d2 >= 1.0f) continue;
-                const float fall = (1.0f - d2) * (1.0f - d2) * 0.65f;
-                uint32_t& p = aur[static_cast<size_t>(y) * aw + x];
-                add(p, 16, (color >> 16) & 255, fall);
-                add(p, 8, (color >> 8) & 255, fall);
-                add(p, 0, color & 255, fall);
+    // cache: a aurora só depende do tamanho da área
+    static std::vector<uint32_t> aur;
+    static int cachedW = 0;
+    static int cachedH = 0;
+    if (cachedW != aw || cachedH != ah || aur.empty()) {
+        aur.assign(static_cast<size_t>(aw) * ah, 0xFF000000);
+
+        auto add = [](uint32_t& p, int shift, uint32_t v, float k) {
+            const int cur = (p >> shift) & 255;
+            const int nv = std::min(255, cur + static_cast<int>(v * k));
+            p = (p & ~(255u << shift)) | (static_cast<uint32_t>(nv) << shift);
+        };
+        auto blob = [&](float bx, float by, float brx, float bry, uint32_t color) {
+            for (int y = 0; y < ah; ++y) {
+                for (int x = 0; x < aw; ++x) {
+                    const float dx = (x - bx) / brx;
+                    const float dy = (y - by) / bry;
+                    const float d2 = dx * dx + dy * dy;
+                    if (d2 >= 1.0f) continue;
+                    const float fall = (1.0f - d2) * (1.0f - d2) * 0.65f;
+                    uint32_t& p = aur[static_cast<size_t>(y) * aw + x];
+                    add(p, 16, (color >> 16) & 255, fall);
+                    add(p, 8, (color >> 8) & 255, fall);
+                    add(p, 0, color & 255, fall);
+                }
             }
-        }
-    };
-    blob(aw * 0.18f, ah * 0.5f, aw * 0.55f, ah * 1.5f, kAccentA);
-    blob(aw * 0.85f, ah * 0.2f, aw * 0.60f, ah * 1.3f, kAccentB);
+        };
+        blob(aw * 0.18f, ah * 0.5f, aw * 0.55f, ah * 1.5f, kAccentA);
+        blob(aw * 0.85f, ah * 0.2f, aw * 0.60f, ah * 1.3f, kAccentB);
 
-    BlurARGB(aur, aw, ah, 5);
+        BlurARGB(aur, aw, ah, 5);
+        cachedW = aw;
+        cachedH = ah;
+    }
 
     for (int y = area.y; y < area.y + area.h; ++y) {
         for (int x = area.x; x < area.x + area.w; ++x) {
@@ -744,12 +753,32 @@ void EnsureTexture() {
                                  SDL_TEXTUREACCESS_STREAMING, g_winW, g_winH);
 }
 
-void Redraw() {
+void Redraw(bool barOnly) {
     g_canvas.Resize(g_winW, g_winH);
-    g_canvas.Clear(kWindowBg);
-    if (g_layout.visible) DrawBar(g_canvas);
 
-    SDL_UpdateTexture(g_texture, nullptr, g_canvas.px.data(), g_canvas.w * 4);
+    SDL_Rect dirty{ 0, 0, g_winW, g_winH };
+    if (barOnly && g_layout.visible) {
+        // repinta só a região da barra (com margem para a sombra)
+        dirty = { g_layout.bar.x - 8, g_layout.bar.y - 8,
+                  g_layout.bar.w + 16, g_layout.bar.h + 20 };
+        if (dirty.x < 0) dirty.x = 0;
+        if (dirty.y < 0) dirty.y = 0;
+        if (dirty.x + dirty.w > g_winW) dirty.w = g_winW - dirty.x;
+        if (dirty.y + dirty.h > g_winH) dirty.h = g_winH - dirty.y;
+
+        for (int y = dirty.y; y < dirty.y + dirty.h; ++y) {
+            auto begin = g_canvas.px.begin() + static_cast<size_t>(y) * g_canvas.w + dirty.x;
+            std::fill(begin, begin + dirty.w, kWindowBg);
+        }
+        DrawBar(g_canvas);
+    } else {
+        g_canvas.Clear(kWindowBg);
+        if (g_layout.visible) DrawBar(g_canvas);
+    }
+
+    SDL_UpdateTexture(g_texture, &dirty,
+                      &g_canvas.px[static_cast<size_t>(dirty.y) * g_canvas.w + dirty.x],
+                      g_canvas.w * 4);
     SDL_RenderClear(g_renderer);
     SDL_RenderCopy(g_renderer, g_texture, nullptr, nullptr);
     SDL_RenderPresent(g_renderer);
@@ -883,7 +912,8 @@ int main(int argc, char* argv[]) {
     }
 
     bool running = true;
-    bool dirty = true;
+    bool dirtyFull = true;
+    bool dirtyBar = false;
     Uint32 lastProgress = SDL_GetTicks();
     while (running) {
         SDL_Event e;
@@ -899,25 +929,25 @@ int main(int argc, char* argv[]) {
                     SDL_GetWindowSize(g_window, &g_winW, &g_winH);
                     LayoutUi(g_winW, g_winH);
                     EnsureTexture();
-                    dirty = true;
+                    dirtyFull = true;
                 }
                 break;
             case SDL_KEYDOWN:
                 HandleKey(e.key.keysym.sym);
-                dirty = true;
+                dirtyFull = true;
                 break;
             case SDL_MOUSEMOTION:
                 if (g_dragSeek) {
                     SeekToX(e.motion.x);
-                    dirty = true;
+                    dirtyBar = true;
                 } else if (g_dragVolume) {
                     if (g_player) g_player->SetVolume(VolumeAt(e.motion.x));
-                    dirty = true;
+                    dirtyBar = true;
                 } else {
                     const Hit h = HitTestControls(e.motion.x, e.motion.y);
                     if (h != g_hover) {
                         g_hover = h;
-                        dirty = true;
+                        dirtyBar = true;
                     }
                 }
                 break;
@@ -933,24 +963,24 @@ int main(int argc, char* argv[]) {
                     } else if (h != Hit::Nothing) {
                         DoAction(h);
                     }
-                    dirty = true;
+                    dirtyFull = true;
                 }
                 break;
             case SDL_MOUSEBUTTONUP:
                 g_dragSeek = false;
                 g_dragVolume = false;
-                dirty = true;
+                dirtyFull = true;
                 break;
             case SDL_MOUSEWHEEL:
                 if (g_player) {
                     g_player->SetVolume(g_player->Volume() + (e.wheel.y > 0 ? 0.05f : -0.05f));
-                    dirty = true;
+                    dirtyFull = true;
                 }
                 break;
             case SDL_DROPFILE:
                 OpenFile(e.drop.file);
                 SDL_free(e.drop.file);
-                dirty = true;
+                dirtyFull = true;
                 break;
             default:
                 break;
@@ -962,11 +992,15 @@ int main(int argc, char* argv[]) {
         const Uint32 now = SDL_GetTicks();
         if (g_player && g_player->IsPlaying() && now - lastProgress >= 100) {
             lastProgress = now;
-            dirty = true;
+            dirtyBar = true;
         }
-        if (dirty) {
-            Redraw();
-            dirty = false;
+        if (dirtyFull) {
+            Redraw(false);
+            dirtyFull = false;
+            dirtyBar = false;
+        } else if (dirtyBar) {
+            if (g_layout.visible) Redraw(true);
+            dirtyBar = false;
         }
     }
 

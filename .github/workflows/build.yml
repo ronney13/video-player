@@ -1,0 +1,105 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Windows: compila e gera EXE + MSI
+  # ---------------------------------------------------------------------------
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ferramentas (Inno Setup + WiX)
+        run: |
+          choco install innosetup -y --no-progress
+          dotnet tool install --global wix
+
+      - name: Dependências e assets
+        shell: pwsh
+        run: |
+          ./setup-deps.ps1
+          ./tools/make-assets.ps1
+
+      - name: Compilar + instaladores
+        shell: pwsh
+        run: |
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          ./build-installers.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: |
+            dist/VideoPlayerSetup.exe
+            dist/VideoPlayer.msi
+
+  # ---------------------------------------------------------------------------
+  # Linux: compila e gera DEB + RPM + AppImage
+  # ---------------------------------------------------------------------------
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependências
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake pkg-config \
+            libsdl2-dev libsdl2-ttf-dev libvlc-dev libavformat-dev libavcodec-dev \
+            libavutil-dev libswscale-dev libswresample-dev libx11-dev \
+            dpkg-dev fakeroot rpm squashfs-tools zsync curl
+
+      - name: Compilar + pacotes
+        run: |
+          cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux -j"$(nproc)"
+          bash packaging/build-linux-packages.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist-linux/*.deb
+            dist-linux/*.rpm
+            dist-linux/*.AppImage
+
+  # ---------------------------------------------------------------------------
+  # Tag vX.Y.Z: cria o Release com tudo + latest.json do auto-update
+  # ---------------------------------------------------------------------------
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+
+      - name: Manifesto de atualização
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          cat > latest.json <<EOF
+          {
+            "version": "$VERSION",
+            "url": "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}/VideoPlayerSetup.exe"
+          }
+          EOF
+          cat latest.json
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            latest.json
+            windows-installers/VideoPlayerSetup.exe
+            windows-installers/VideoPlayer.msi
+            linux-packages/*.deb
+            linux-packages/*.rpm
+            linux-packages/*.AppImage
