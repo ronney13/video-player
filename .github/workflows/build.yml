@@ -19,7 +19,7 @@ jobs:
       - name: Ferramentas (Inno Setup + WiX)
         run: |
           choco install innosetup -y --no-progress
-          dotnet tool install --global wix
+          dotnet tool install --global wix --version "5.*"
 
       - name: Dependências e assets
         shell: pwsh
