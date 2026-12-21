@@ -28,7 +28,6 @@
 #include "updater.hpp"
 #include "associations.hpp"
 #include "settings.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -52,6 +51,8 @@ constexpr UINT kMsgToggleFullscreen = WM_APP + 1;
 constexpr UINT_PTR kTimerRender = 1;
 constexpr int IDI_APPICON = 101;
 
+enum class Backend { Auto, MF, VLC, FFmpeg };
+
 HWND g_hwnd = nullptr;
 HWND g_videoHwnd = nullptr;
 IVideoPlayer* g_player = nullptr;
@@ -59,6 +60,7 @@ std::wstring g_fileName;
 std::wstring g_currentPath;
 
 settings::AppSettings g_settings;
+Backend g_backendPref = Backend::Auto;
 bool g_settingsOpen = false;
 int g_settingsHover = -1;
 constexpr int kSettingsRowCount = 5;
@@ -197,6 +199,7 @@ Theme MakeTheme(bool light) {
 void UpdateTheme() { g_theme = MakeTheme(SystemUsesLightTheme()); }
 
 // definidas mais abaixo
+bool EnsurePlayer();
 void ToggleSettings();
 void SettingsClick(int row);
 void SwitchBackend();
@@ -308,7 +311,12 @@ void TogglePlay() {
 }
 
 void OpenFile(const std::wstring& path) {
-    if (!g_player || path.empty()) return;
+    if (path.empty()) return;
+    if (!EnsurePlayer()) {
+        MessageBoxW(g_hwnd, L"Nenhum backend de reprodução disponível.",
+                    L"Video Player", MB_ICONERROR);
+        return;
+    }
     if (!g_player->Open(path)) {
         MessageBoxW(g_hwnd,
                     L"Não foi possível abrir o arquivo.\n"
@@ -1355,8 +1363,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // ---------------------------------------------------------------------------
 // Backend
 // ---------------------------------------------------------------------------
-enum class Backend { Auto, MF, VLC, FFmpeg };
-
 Backend ParseBackend(const std::wstring& s) {
     if (s == L"mf") return Backend::MF;
     if (s == L"vlc") return Backend::VLC;
@@ -1391,6 +1397,13 @@ IVideoPlayer* CreateBackend(Backend pref) {
     return nullptr;
 }
 
+// Cria o backend só quando necessário (abrir vídeo): o app abre na hora.
+bool EnsurePlayer() {
+    if (g_player) return true;
+    g_player = CreateBackend(g_backendPref);
+    return g_player != nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // Ajustes
 // ---------------------------------------------------------------------------
@@ -1402,8 +1415,8 @@ void SwitchBackend() {
         delete g_player;
         g_player = nullptr;
     }
-    g_player = CreateBackend(ParseBackend(g_settings.backend));
-    if (!g_player) return;
+    g_backendPref = ParseBackend(g_settings.backend);
+    if (!EnsurePlayer()) return;
     if (!path.empty() && g_player->Open(path) && pos > 0.5) g_player->SeekTo(pos);
 }
 
@@ -1586,16 +1599,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         LocalFree(argv);
     }
 
-    g_player = CreateBackend(pref);
-    if (!g_player) {
-        MessageBoxW(g_hwnd, L"Nenhum backend de reprodução disponível.",
-                    L"Video Player", MB_ICONERROR);
-        DestroyWindow(g_hwnd);
-        MFShutdown();
-        GdiplusShutdown(g_gdiToken);
-        CoUninitialize();
-        return 1;
-    }
+    g_backendPref = pref;
 
     SetTimer(g_hwnd, kTimerRender, 10, nullptr);
     if (!initialFile.empty()) OpenFile(initialFile);

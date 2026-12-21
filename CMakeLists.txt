@@ -85,7 +85,7 @@ if(EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h" AND EXISTS "${SDL2_ROOT}
     target_compile_definitions(video_player PRIVATE HAVE_FFMPEG=1)
 
     # só as DLLs que o app usa (avfilter/avdevice ficam de fora)
-    file(GLOB FFMPEG_ALL_DLLS "${FFMPEG_ROOT}/bin/av*.dll")
+    file(GLOB FFMPEG_ALL_DLLS "${FFMPEG_ROOT}/bin/*.dll")
     set(FFMPEG_DLLS)
     foreach(dll ${FFMPEG_ALL_DLLS})
         get_filename_component(name "${dll}" NAME)
