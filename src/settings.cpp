@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <cmath>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -213,8 +214,17 @@ void SaveResume(const std::wstring& path, double seconds) {
     if (path.empty()) return;
     std::lock_guard lock(g_mutex);
     LoadResumeIfNeeded();
-    if (seconds < 1.0) g_resume.erase(path);
-    else g_resume[path] = seconds;
+
+    const auto it = g_resume.find(path);
+    const double old = it == g_resume.end() ? 0.0 : it->second;
+
+    if (seconds < 1.0) {
+        if (it == g_resume.end()) return;  // nada para apagar
+        g_resume.erase(path);
+    } else {
+        if (std::abs(old - seconds) < 2.0) return;  // quase igual: não reescreve
+        g_resume[path] = seconds;
+    }
     while (g_resume.size() > 100) g_resume.erase(g_resume.begin());
     FlushResume();
 }

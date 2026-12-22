@@ -13,7 +13,7 @@
 namespace updater {
 
 // Versão atual do app (mantenha em sincronia com CMakeLists / .iss / .wxs).
-inline constexpr const wchar_t* kVersion = L"0.3.6";
+inline constexpr const wchar_t* kVersion = L"0.3.7";
 
 // Endereço do manifesto. Padrão: servidor local do projeto
 // (update-server\server.ps1). Troque quando publicar de verdade.

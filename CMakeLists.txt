@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(video_player VERSION 0.3.6 LANGUAGES CXX)
+project(video_player VERSION 0.3.7 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -106,6 +106,13 @@ endif()
 # ---------------------------------------------------------------------------
 add_executable(mf_min WIN32 tests/mf_min.cpp)
 target_link_libraries(mf_min PRIVATE mfplay mfplat mfuuid mf ole32 shell32)
+
+add_executable(vlc_min tests/vlc_min.cpp)
+if(EXISTS "${VLC_ROOT}/lib/libvlc.lib")
+    target_include_directories(vlc_min SYSTEM PRIVATE "${VLC_ROOT}/include")
+    target_link_directories(vlc_min PRIVATE "${VLC_ROOT}/lib")
+    target_link_libraries(vlc_min PRIVATE libvlc mfplat mfuuid mf ole32)
+endif()
 
 # ===========================================================================
 # Linux

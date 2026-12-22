@@ -64,6 +64,9 @@ int g_playlistIndex = -1;
 std::string g_backendPref = "auto";  // auto | vlc | ffmpeg
 bool g_subtitleLoaded = false;
 bool g_alwaysOnTop = false;
+bool g_endHandled = false;
+bool g_loading = false;
+std::string g_loadingName;
 Uint32 g_lastResumeSave = 0;
 
 bool g_settingsOpen = false;
@@ -474,7 +477,15 @@ void PlayIndex(int index, bool resume = true) {
         std::fprintf(stderr, "Nenhum backend disponível\n");
         return;
     }
-    if (!g_player->Open(Utf8ToWide(path))) {
+
+    // mostra "Abrindo..." enquanto o backend inicializa (pode demorar)
+    g_loadingName = path;
+    g_loading = true;
+    Redraw(false);
+    const bool opened = g_player->Open(Utf8ToWide(path));
+    g_loading = false;
+
+    if (!opened) {
         std::fprintf(stderr, "não consegui abrir: %s\n", path.c_str());
         return;
     }
@@ -483,6 +494,7 @@ void PlayIndex(int index, bool resume = true) {
     const size_t slash = path.find_last_of('/');
     g_fileName = slash == std::string::npos ? path : path.substr(slash + 1);
     g_subtitleLoaded = false;
+    g_endHandled = false;
 
     if (resume) {
         const double pos = settings::LoadResume(Utf8ToWide(path));
@@ -669,7 +681,8 @@ void RegisterAssociations() {
     for (const char* m : mimes) {
         const std::string cmd =
             std::string("xdg-mime default video-player.desktop ") + m + " >/dev/null 2>&1";
-        std::system(cmd.c_str());
+        const int rc = std::system(cmd.c_str());
+        (void)rc;
     }
 }
 
@@ -907,7 +920,11 @@ void DrawBar(Canvas& c) {
 
     // título
     std::string title = g_fileName.empty() ? "Nenhum vídeo aberto" : g_fileName;
-    if (g_player) title += std::string("  ·  ") + g_player->Name();
+    if (g_loading) {
+        title = "Abrindo " + g_loadingName + "…";
+    } else if (g_player) {
+        title += std::string("  ·  ") + g_player->Name();
+    }
     if (g_playlist.size() > 1) {
         title += "  (" + std::to_string(g_playlistIndex + 1) + "/" +
                  std::to_string(g_playlist.size()) + ")";
@@ -1310,14 +1327,20 @@ int main(int argc, char* argv[]) {
 
         const Uint32 now = SDL_GetTicks();
 
-        // fim do vídeo: avança a playlist (ou limpa a retomada)
+        // fim do vídeo: avança a playlist (uma vez só)
         if (g_player && g_player->AtEnd()) {
-            if (!g_filePath.empty()) settings::SaveResume(Utf8ToWide(g_filePath), 0.0);
-            if (g_playlist.size() > 1) PlayNext();
-        } else if (g_player && g_player->IsPlaying() && now - g_lastResumeSave >= 15000 &&
-                   !g_filePath.empty()) {
-            g_lastResumeSave = now;
-            settings::SaveResume(Utf8ToWide(g_filePath), g_player->Position());
+            if (!g_endHandled) {
+                g_endHandled = true;
+                if (!g_filePath.empty()) settings::SaveResume(Utf8ToWide(g_filePath), 0.0);
+                if (g_playlist.size() > 1) PlayNext();
+            }
+        } else {
+            g_endHandled = false;
+            if (g_player && g_player->IsPlaying() && now - g_lastResumeSave >= 15000 &&
+                !g_filePath.empty()) {
+                g_lastResumeSave = now;
+                settings::SaveResume(Utf8ToWide(g_filePath), g_player->Position());
+            }
         }
 
         if (g_player && g_player->IsPlaying() && now - lastProgress >= 100) {

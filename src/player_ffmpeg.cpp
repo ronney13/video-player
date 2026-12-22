@@ -185,6 +185,7 @@ public:
     // ------------------------------------------------------------------
     void Play() override {
         if (!m_fmt) return;
+        if (m_eof) SeekTo(0.0);  // terminou: recomeça
         m_paused = false;
         if (m_audioDev) SDL_PauseAudioDevice(m_audioDev, 0);
         m_clockTickAt = NowSeconds();

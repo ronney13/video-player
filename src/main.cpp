@@ -63,6 +63,9 @@ std::vector<std::wstring> g_playlist;
 int g_playlistIndex = -1;
 bool g_subtitleLoaded = false;
 bool g_alwaysOnTop = false;
+bool g_endHandled = false;
+bool g_loading = false;
+std::wstring g_loadingName;
 ULONGLONG g_lastResumeSave = 0;
 
 settings::AppSettings g_settings;
@@ -333,7 +336,14 @@ void PlayIndex(int index, bool resume = true) {
                     L"Video Player", MB_ICONERROR);
         return;
     }
-    if (!g_player->Open(path)) {
+    g_loadingName = PathFindFileNameW(path.c_str());
+    g_loading = true;
+    InvalidateRect(g_hwnd, nullptr, TRUE);
+    UpdateWindow(g_hwnd);
+    const bool opened = g_player->Open(path);
+    g_loading = false;
+
+    if (!opened) {
         MessageBoxW(g_hwnd,
                     L"Não foi possível abrir o arquivo.\n"
                     L"O formato pode não ser suportado por este backend.",
@@ -344,6 +354,7 @@ void PlayIndex(int index, bool resume = true) {
     g_fileName = PathFindFileNameW(path.c_str());
     g_currentPath = path;
     g_subtitleLoaded = false;
+    g_endHandled = false;
     UpdateCaption();
 
     if (resume) {
@@ -844,7 +855,9 @@ void DrawTitleRow(Graphics& g) {
     SolidBrush muted(g_theme.muted);
 
     std::wstring title = g_fileName.empty() ? L"Nenhum vídeo aberto" : g_fileName;
-    if (g_player) {
+    if (g_loading) {
+        title = L"Abrindo " + g_loadingName + L"…";
+    } else if (g_player) {
         title += L"  ·  ";
         title += FromUtf8(g_player->Name());
     }
@@ -1221,7 +1234,11 @@ void HandleKey(UINT vk) {
     case ']': CycleRate(1); break;
     case 'V': ToggleSubtitle(); break;
     case 'C': TakeSnapshot(); break;
-    case 'T': ToggleAlwaysOnTop(); break;
+    case 'T':
+        ToggleAlwaysOnTop();
+        g_settings.alwaysOnTop = g_alwaysOnTop;
+        settings::Save(g_settings);
+        break;
     case 'O': OpenFileDialog(); break;
     case 'F':
     case VK_F11: ToggleFullscreen(); break;
@@ -1368,14 +1385,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_player) g_player->Render();
             ++g_timerTicks;
 
-            // fim do vídeo: avança a playlist (ou limpa a retomada)
+            // fim do vídeo: avança a playlist (uma vez só)
             if (g_player && g_player->AtEnd()) {
-                if (!g_currentPath.empty()) settings::SaveResume(g_currentPath, 0.0);
-                if (g_playlist.size() > 1) PlayNext();
-            } else if (g_player && g_player->IsPlaying() &&
-                       GetTickCount64() - g_lastResumeSave > 15000 && !g_currentPath.empty()) {
-                g_lastResumeSave = GetTickCount64();
-                settings::SaveResume(g_currentPath, g_player->Position());
+                if (!g_endHandled) {
+                    g_endHandled = true;
+                    if (!g_currentPath.empty()) settings::SaveResume(g_currentPath, 0.0);
+                    if (g_playlist.size() > 1) PlayNext();
+                }
+            } else {
+                g_endHandled = false;
+                if (g_player && g_player->IsPlaying() &&
+                    GetTickCount64() - g_lastResumeSave > 15000 && !g_currentPath.empty()) {
+                    g_lastResumeSave = GetTickCount64();
+                    settings::SaveResume(g_currentPath, g_player->Position());
+                }
             }
 
             if (g_timerTicks % 10 == 0 && g_layout.visible && g_player &&

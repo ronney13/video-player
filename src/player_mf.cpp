@@ -113,6 +113,7 @@ public:
 
     void Play() override {
         if (!m_player) return;
+        m_ended = false;
         MFP_MEDIAPLAYER_STATE st = MFP_MEDIAPLAYER_STATE_EMPTY;
         if (FAILED(m_player->GetState(&st))) return;
         if (st == MFP_MEDIAPLAYER_STATE_STOPPED) SeekTo(0.0);
@@ -143,6 +144,7 @@ public:
 
     void SeekTo(double seconds) override {
         if (!m_player || m_duration <= 0.0) return;
+        m_ended = false;
         const double target = std::clamp(seconds, 0.0, m_duration);
         m_base = target;
         m_anchor = GetTickCount64();
