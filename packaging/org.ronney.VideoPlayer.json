@@ -53,13 +53,58 @@
         "--disable-programs",
         "--disable-static",
         "--enable-shared",
-        "--enable-gpl"
+        "--enable-gpl",
+        "--disable-nvenc",
+        "--disable-nvdec",
+        "--disable-cuvid",
+        "--disable-cuda",
+        "--disable-vulkan"
       ],
       "sources": [
         {
           "type": "git",
           "url": "https://github.com/FFmpeg/FFmpeg.git",
-          "tag": "n7.1"
+          "tag": "n6.1"
+        }
+      ]
+    },
+    {
+      "name": "vlc",
+      "config-opts": [
+        "--disable-nls",
+        "--disable-lua",
+        "--disable-dbus",
+        "--disable-live555",
+        "--disable-dvdread",
+        "--disable-dvdnav",
+        "--disable-bluray",
+        "--disable-smbclient",
+        "--disable-sftp",
+        "--disable-nfs",
+        "--disable-upnp",
+        "--disable-libva",
+        "--disable-qt",
+        "--disable-a52",
+        "--disable-mad",
+        "--disable-mpeg2",
+        "--disable-faad",
+        "--disable-twolame",
+        "--disable-fluidsynth",
+        "--disable-chromaprint",
+        "--disable-chromecast",
+        "--disable-gme",
+        "--disable-sid",
+        "--disable-modplug",
+        "--disable-openmpt",
+        "--disable-gst-decode",
+        "--disable-taglib",
+        "BUILDCC=gcc"
+      ],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://download.videolan.org/vlc/3.0.21/vlc-3.0.21.tar.xz",
+          "sha256": "24dbbe1d7dfaeea0994d5def0bbde200177347136dbfe573f5b6a4cee25afbb0"
         }
       ]
     },
