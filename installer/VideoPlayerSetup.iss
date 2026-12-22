@@ -19,6 +19,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 SetupIconFile=..\assets\app.ico
+LicenseFile=..\LICENSE
 WizardImageFile=..\assets\wizard.bmp
 WizardSmallImageFile=..\assets\wizard-small.bmp
 OutputDir=..\dist

@@ -188,6 +188,13 @@ Requer Inno Setup 6 e WiX v5 (opcionais, cada um gera seu formato).
 
 Roda do mouse ajusta o volume. Duplo clique no vídeo alterna tela cheia.
 
+## 🎬 Baseado no VLC
+
+O motor principal do player é a **libVLC** (do VLC media player, da
+VideoLAN) e as próximas versões vão aprofundar essa base - Media Foundation
+e FFmpeg+SDL2 ficam como alternativas. Créditos e licenças de terceiros em
+[NOTICE](NOTICE).
+
 ## 📜 Licença
 
 Este projeto é distribuído sob a **GNU General Public License v3.0** (ver

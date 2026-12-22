@@ -1,0 +1,32 @@
+Video Player - créditos de terceiros
+=====================================
+
+Este projeto é distribuído sob a GNU General Public License v3.0 (GPL-3.0).
+Ele usa e redistribui os seguintes componentes de terceiros:
+
+libVLC / VLC media player
+  Motor de reprodução principal (backend padrão, base das próximas versões).
+  Autor: VideoLAN e contribuidores - https://www.videolan.org/
+  Licença: GNU Lesser General Public License 2.1+ (libVLC)
+           GNU General Public License 2.0+ (aplicativo VLC)
+
+FFmpeg
+  Demux e decodificação de vídeo/áudio (backend alternativo e Linux).
+  Autor: equipe FFmpeg - https://ffmpeg.org/
+  Licença: GNU General Public License (o build compartilhado usado é GPL)
+
+SDL2 / SDL2_ttf
+  Janela, renderização, áudio e texto (versão Linux e backend FFmpeg).
+  Autor: Sam Lantinga e contribuidores - https://www.libsdl.org/
+  Licença: zlib
+
+DejaVu Fonts
+  Fonte da interface na versão Linux.
+  Licença: Bitstream Vera (livre para redistribuição)
+
+Media Foundation, GDI+, WinHTTP, DWM
+  APIs do Windows (Microsoft) usadas pela versão Windows.
+
+Inno Setup / WiX Toolset
+  Geração dos instaladores Windows (ferramentas, não fazem parte do app).
+  https://jrsoftware.org/isinfo.php - https://wixtoolset.org/
