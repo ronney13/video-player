@@ -27,6 +27,8 @@ extern "C" {
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -228,6 +230,73 @@ public:
     float Volume() const override { return m_volume; }
     void SetMute(bool mute) override { m_mute = mute; }
     bool Mute() const override { return m_mute; }
+
+    bool AtEnd() const override { return m_eof; }
+
+    bool SupportsSnapshot() const override { return true; }
+    const wchar_t* SnapshotExtension() const override { return L"bmp"; }
+    bool TakeSnapshot(const std::wstring& path) override {
+        std::lock_guard lock(m_mutex);
+        if (m_frameFront.empty() || m_frameW <= 0 || m_frameH <= 0) return false;
+
+        std::FILE* f = nullptr;
+#ifdef _WIN32
+        if (_wfopen_s(&f, path.c_str(), L"wb") != 0) f = nullptr;
+#else
+        std::string utf8;
+        for (const wchar_t wc : path) {
+            const uint32_t cp = static_cast<uint32_t>(wc);
+            if (cp < 0x80) {
+                utf8 += static_cast<char>(cp);
+            } else if (cp < 0x800) {
+                utf8 += static_cast<char>(0xC0 | (cp >> 6));
+                utf8 += static_cast<char>(0x80 | (cp & 0x3F));
+            } else if (cp < 0x10000) {
+                utf8 += static_cast<char>(0xE0 | (cp >> 12));
+                utf8 += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                utf8 += static_cast<char>(0x80 | (cp & 0x3F));
+            } else {
+                utf8 += static_cast<char>(0xF0 | (cp >> 18));
+                utf8 += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+                utf8 += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                utf8 += static_cast<char>(0x80 | (cp & 0x3F));
+            }
+        }
+        f = std::fopen(utf8.c_str(), "wb");
+#endif
+        if (!f) return false;
+
+        const int w = m_frameW;
+        const int h = m_frameH;
+        const uint32_t imgSize = static_cast<uint32_t>(w) * h * 4;
+        uint8_t hdr[54] = {};
+        hdr[0] = 'B';
+        hdr[1] = 'M';
+        const uint32_t fileSize = 54 + imgSize;
+        std::memcpy(&hdr[2], &fileSize, 4);
+        const uint32_t offset = 54;
+        std::memcpy(&hdr[10], &offset, 4);
+        const uint32_t hdrSize = 40;
+        std::memcpy(&hdr[14], &hdrSize, 4);
+        const int32_t iw = w;
+        const int32_t ih = h;
+        std::memcpy(&hdr[18], &iw, 4);
+        std::memcpy(&hdr[22], &ih, 4);
+        const uint16_t planes = 1;
+        const uint16_t bpp = 32;
+        std::memcpy(&hdr[26], &planes, 2);
+        std::memcpy(&hdr[28], &bpp, 2);
+        std::memcpy(&hdr[34], &imgSize, 4);
+
+        std::fwrite(hdr, 1, sizeof(hdr), f);
+        // BMP é bottom-up; o frame já é BGRA (ARGB8888 little-endian)
+        for (int y = h - 1; y >= 0; --y) {
+            std::fwrite(&m_frameFront[static_cast<size_t>(y) * w * 4], 1,
+                        static_cast<size_t>(w) * 4, f);
+        }
+        std::fclose(f);
+        return true;
+    }
 
     // Chamado pela janela a cada tick do timer: desenha o frame mais recente.
     void Render() override {

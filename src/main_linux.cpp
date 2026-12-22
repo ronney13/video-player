@@ -18,6 +18,7 @@
 #include <X11/Xlib.h>
 
 #include "player.hpp"
+#include "settings.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -57,6 +59,23 @@ int g_winH = 680;
 IVideoPlayer* g_player = nullptr;
 std::string g_filePath;
 std::string g_fileName;
+std::vector<std::string> g_playlist;
+int g_playlistIndex = -1;
+std::string g_backendPref = "auto";  // auto | vlc | ffmpeg
+bool g_subtitleLoaded = false;
+bool g_alwaysOnTop = false;
+Uint32 g_lastResumeSave = 0;
+
+bool g_settingsOpen = false;
+int g_settingsHover = -1;
+constexpr int kSettingsRowCount = 4;
+SDL_Rect g_settingsCard{};
+SDL_Rect g_settingsRows[kSettingsRowCount]{};
+
+// definidas mais abaixo
+void Redraw(bool barOnly);
+void ToggleSettings();
+IVideoPlayer* CreateBackend();
 
 struct X11Video {
     Display* display = nullptr;
@@ -404,6 +423,21 @@ void LayoutUi(int w, int h) {
     }
 
     g_layout = L;
+
+    // cartão de ajustes (centralizado na área de vídeo)
+    constexpr int kCardW = 480;
+    constexpr int kRowH = 46;
+    constexpr int kHeaderH = 56;
+    const int cardH = kHeaderH + kSettingsRowCount * kRowH + 14;
+    const int cardX = video.x + video.w / 2 - kCardW / 2;
+    const int cardY = video.y + video.h / 2 - cardH / 2;
+    g_settingsCard = { cardX, cardY, kCardW, cardH };
+    int rowY = g_settingsCard.y + kHeaderH;
+    for (int i = 0; i < kSettingsRowCount; ++i) {
+        g_settingsRows[i] = { g_settingsCard.x + 14, rowY, g_settingsCard.w - 28, kRowH - 6 };
+        rowY += kRowH;
+    }
+
     g_x11.x = video.x;
     g_x11.y = video.y;
     g_x11.w = std::max(1, video.w);
@@ -424,15 +458,119 @@ void TogglePlay() {
     else g_player->Play();
 }
 
-void OpenFile(const std::string& path) {
-    if (!g_player || path.empty()) return;
+void PlayIndex(int index, bool resume = true) {
+    if (g_playlist.empty()) return;
+
+    if (g_player && !g_filePath.empty()) {
+        settings::SaveResume(Utf8ToWide(g_filePath), g_player->Position());
+    }
+
+    const int size = static_cast<int>(g_playlist.size());
+    g_playlistIndex = ((index % size) + size) % size;
+    const std::string& path = g_playlist[static_cast<size_t>(g_playlistIndex)];
+
+    if (!g_player) g_player = CreateBackend();
+    if (!g_player) {
+        std::fprintf(stderr, "Nenhum backend disponível\n");
+        return;
+    }
     if (!g_player->Open(Utf8ToWide(path))) {
         std::fprintf(stderr, "não consegui abrir: %s\n", path.c_str());
         return;
     }
+
     g_filePath = path;
     const size_t slash = path.find_last_of('/');
     g_fileName = slash == std::string::npos ? path : path.substr(slash + 1);
+    g_subtitleLoaded = false;
+
+    if (resume) {
+        const double pos = settings::LoadResume(Utf8ToWide(path));
+        const double dur = g_player->Duration();
+        if (pos > 3.0 && (dur <= 0.0 || pos < dur - 3.0)) g_player->SeekTo(pos);
+    }
+}
+
+void OpenFiles(const std::vector<std::string>& files, size_t startIndex) {
+    if (files.empty()) return;
+    g_playlist = files;
+    PlayIndex(static_cast<int>(startIndex));
+}
+
+void OpenFile(const std::string& path) {
+    if (path.empty()) return;
+    OpenFiles({ path }, 0);
+}
+
+void PlayNext() {
+    if (g_playlist.size() > 1) PlayIndex(g_playlistIndex + 1);
+}
+
+void PlayPrev() {
+    if (g_playlist.size() > 1) PlayIndex(g_playlistIndex - 1);
+}
+
+void ToggleAlwaysOnTop() {
+    g_alwaysOnTop = !g_alwaysOnTop;
+    SDL_SetWindowAlwaysOnTop(g_window, g_alwaysOnTop ? SDL_TRUE : SDL_FALSE);
+}
+
+void CycleRate(int direction) {
+    static const float rates[] = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f };
+    if (!g_player || !g_player->SupportsRate()) return;
+    const float cur = g_player->Rate();
+    int idx = 2;
+    for (int i = 0; i < 7; ++i) {
+        if (std::abs(rates[i] - cur) < 0.01f) {
+            idx = i;
+            break;
+        }
+    }
+    idx = std::clamp(idx + direction, 0, 6);
+    g_player->SetRate(rates[idx]);
+}
+
+void ToggleSubtitle() {
+    if (!g_player || !g_player->SupportsSubtitles()) return;
+    if (g_subtitleLoaded) {
+        g_player->SetSubtitleVisible(!g_player->SubtitleVisible());
+        return;
+    }
+    FILE* f = popen("zenity --file-selection --title='Abrir legenda' --file-filter='Legendas | *.srt *.vtt *.ass *.ssa *.sub' 2>/dev/null", "r");
+    std::string path;
+    if (f) {
+        char buf[4096] = {};
+        while (fgets(buf, sizeof(buf), f)) path += buf;
+        pclose(f);
+    }
+    while (!path.empty() && (path.back() == '\n' || path.back() == '\r')) path.pop_back();
+    if (!path.empty()) g_subtitleLoaded = g_player->AddSubtitle(Utf8ToWide(path));
+}
+
+void TakeSnapshot() {
+    if (!g_player || !g_player->SupportsSnapshot() || g_filePath.empty()) return;
+
+    std::string dir = g_filePath;
+    std::string base = dir;
+    const size_t slash = dir.find_last_of('/');
+    if (slash != std::string::npos) {
+        base = dir.substr(slash + 1);
+        dir = dir.substr(0, slash);
+    } else {
+        dir = ".";
+    }
+    const size_t dot = base.find_last_of('.');
+    if (dot != std::string::npos) base = base.substr(0, dot);
+
+    const time_t now = time(nullptr);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    char file[2048];
+    std::snprintf(file, sizeof(file), "%s/%s_%04d%02d%02d_%02d%02d%02d.%s",
+                  dir.c_str(), base.c_str(), tmv.tm_year + 1900, tmv.tm_mon + 1,
+                  tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec,
+                  g_player->SnapshotExtension() == std::wstring(L"bmp") ? "bmp" : "png");
+    g_player->TakeSnapshot(Utf8ToWide(file));
 }
 
 void OpenFileDialog() {
@@ -503,6 +641,71 @@ void DoAction(Hit h) {
     case Hit::Close: SDL_Event q; q.type = SDL_QUIT; SDL_PushEvent(&q); break;
     default: break;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ajustes
+// ---------------------------------------------------------------------------
+void SwitchBackend() {
+    const std::string path = g_filePath;
+    double pos = 0.0;
+    if (g_player) {
+        pos = g_player->Position();
+        delete g_player;
+        g_player = nullptr;
+    }
+    g_player = CreateBackend();
+    if (!g_player) return;
+    if (!path.empty() && g_player->Open(Utf8ToWide(path)) && pos > 0.5) g_player->SeekTo(pos);
+}
+
+void RegisterAssociations() {
+    // depende do video-player.desktop instalado (vem nos pacotes)
+    const char* mimes[] = {
+        "video/mp4", "video/x-matroska", "video/x-msvideo", "video/quicktime",
+        "video/webm", "video/mpeg", "video/x-ms-wmv", "video/x-flv", "video/mp2t",
+        "video/3gpp", "video/ogg", "video/x-ms-asf", "video/mp4v-es",
+    };
+    for (const char* m : mimes) {
+        const std::string cmd =
+            std::string("xdg-mime default video-player.desktop ") + m + " >/dev/null 2>&1";
+        std::system(cmd.c_str());
+    }
+}
+
+void SettingsClick(int row) {
+    switch (row) {
+    case 0: {
+        static const char* order[] = { "auto", "vlc", "ffmpeg" };
+        int idx = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (g_backendPref == order[i]) {
+                idx = i;
+                break;
+            }
+        }
+        g_backendPref = order[(idx + 1) % 3];
+        SwitchBackend();
+        break;
+    }
+    case 1: ToggleAlwaysOnTop(); break;
+    case 2: RegisterAssociations(); break;
+    default:
+        ToggleSettings();
+        return;
+    }
+    Redraw(false);
+}
+
+void ToggleSettings() {
+    g_settingsOpen = !g_settingsOpen;
+    g_settingsHover = -1;
+    if (g_x11.child) {
+        if (g_settingsOpen) XUnmapWindow(g_x11.display, g_x11.child);
+        else XMapWindow(g_x11.display, g_x11.child);
+        XFlush(g_x11.display);
+    }
+    Redraw(false);
 }
 
 // ---------------------------------------------------------------------------
@@ -607,8 +810,7 @@ void DrawPlayButton(Canvas& c, const SDL_Rect& r, bool playing, bool hover) {
 
 enum class IconKind { Open, Fullscreen, Close };
 
-void DrawIconButton(Canvas& c, const SDL_Rect& r, IconKind kind, bool hover) {
-    if (hover) c.FillRound(r.x, r.y, r.x + r.w, r.y + r.h, 8.0f, 0x24FFFFFF);
+void DrawIconButton(Canvas& c, const SDL_Rect& r, IconKind kind, bool hover) {    if (hover) c.FillRound(r.x, r.y, r.x + r.w, r.y + r.h, 8.0f, 0x24FFFFFF);
 
     const uint32_t col = hover ? 0xFFFFFFFF : kIconColor;
     const int cx = r.x + r.w / 2;
@@ -704,7 +906,17 @@ void DrawBar(Canvas& c) {
     }
 
     // título
-    const std::string title = g_fileName.empty() ? "Nenhum vídeo aberto" : g_fileName;
+    std::string title = g_fileName.empty() ? "Nenhum vídeo aberto" : g_fileName;
+    if (g_player) title += std::string("  ·  ") + g_player->Name();
+    if (g_playlist.size() > 1) {
+        title += "  (" + std::to_string(g_playlistIndex + 1) + "/" +
+                 std::to_string(g_playlist.size()) + ")";
+    }
+    if (g_player && g_player->SupportsRate() && std::abs(g_player->Rate() - 1.0f) > 0.01f) {
+        char rb[32];
+        std::snprintf(rb, sizeof(rb), "  ·  %.2gx", static_cast<double>(g_player->Rate()));
+        title += rb;
+    }
     DrawText(c, g_fontBold, title, b.x + 20, b.y + 10, kTextColor);
 
     // tempo
@@ -745,6 +957,74 @@ void DrawBar(Canvas& c) {
 }
 
 // ---------------------------------------------------------------------------
+// Painel de ajustes
+// ---------------------------------------------------------------------------
+std::string BackendLabel() {
+    if (g_backendPref == "vlc") return "libVLC";
+    if (g_backendPref == "ffmpeg") return "FFmpeg + SDL2";
+    return "Automático";
+}
+
+std::string SettingsRowLabel(int row) {
+    switch (row) {
+    case 0: return "Backend de reprodução";
+    case 1: return "Sempre no topo";
+    case 2: return "Associar arquivos de vídeo";
+    default: return "Fechar";
+    }
+}
+
+std::string SettingsRowValue(int row) {
+    switch (row) {
+    case 0: return BackendLabel();
+    case 1: return g_alwaysOnTop ? "Sim" : "Não";
+    case 2: return "Abrir configurações  ›";
+    default: return "Esc";
+    }
+}
+
+void DrawSettings(Canvas& c) {
+    const SDL_Rect card = g_settingsCard;
+
+    // sombra + vidro
+    c.FillRound(card.x - 4, card.y - 2, card.x + card.w + 4, card.y + card.h + 6,
+                24.0f, 0x1A000000);
+    c.FillRound(card.x - 2, card.y - 1, card.x + card.w + 2, card.y + card.h + 4,
+                22.0f, 0x22000000);
+    DrawAurora(c, card);
+    c.VGradRound(card.x, card.y, card.x + card.w, card.y + card.h, 20.0f,
+                 kPanelTop, kPanelBottom);
+
+    // aro
+    for (int y = card.y; y < card.y + card.h; ++y) {
+        for (int x = card.x; x < card.x + card.w; ++x) {
+            const float cov = Canvas::RoundCov(x + 0.5f, y + 0.5f, (float)card.x,
+                                               (float)card.y, (float)(card.x + card.w),
+                                               (float)(card.y + card.h), 20.0f);
+            const float inner = Canvas::RoundCov(x + 0.5f, y + 0.5f, card.x + 1.0f,
+                                                 card.y + 1.0f, card.x + card.w - 1.0f,
+                                                 card.y + card.h - 1.0f, 19.0f);
+            const float ring = std::max(0.0f, cov - inner);
+            if (ring > 0) {
+                c.Blend(x, y, kBorder, static_cast<uint8_t>(std::clamp(ring, 0.0f, 1.0f) * 255));
+            }
+        }
+    }
+
+    DrawText(c, g_fontBold, "Ajustes", card.x + 24, card.y + 16, kTextColor);
+    DrawText(c, g_fontSmall, "Esc para fechar", card.x + card.w - 24, card.y + 18,
+             kMutedColor, true);
+
+    for (int i = 0; i < kSettingsRowCount; ++i) {
+        const SDL_Rect r = g_settingsRows[i];
+        if (g_settingsHover == i) c.FillRound(r.x, r.y, r.x + r.w, r.y + r.h, 10.0f, 0x20FFFFFF);
+        DrawText(c, g_font, SettingsRowLabel(i), r.x + 12, r.y + 9, kTextColor);
+        DrawText(c, g_fontSmall, SettingsRowValue(i), r.x + r.w - 12, r.y + 10,
+                 kMutedColor, true);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Redesenho + upload
 // ---------------------------------------------------------------------------
 void EnsureTexture() {
@@ -757,7 +1037,7 @@ void Redraw(bool barOnly) {
     g_canvas.Resize(g_winW, g_winH);
 
     SDL_Rect dirty{ 0, 0, g_winW, g_winH };
-    if (barOnly && g_layout.visible) {
+    if (barOnly && g_layout.visible && !g_settingsOpen) {
         // repinta só a região da barra (com margem para a sombra)
         dirty = { g_layout.bar.x - 8, g_layout.bar.y - 8,
                   g_layout.bar.w + 16, g_layout.bar.h + 20 };
@@ -774,6 +1054,7 @@ void Redraw(bool barOnly) {
     } else {
         g_canvas.Clear(kWindowBg);
         if (g_layout.visible) DrawBar(g_canvas);
+        if (g_settingsOpen) DrawSettings(g_canvas);
     }
 
     SDL_UpdateTexture(g_texture, &dirty,
@@ -824,11 +1105,16 @@ bool CreateVideoWindow(SDL_Window* win) {
 IVideoPlayer* CreateBackend() {
     const auto xid = static_cast<uintptr_t>(g_x11.child);
     void* window = xid ? reinterpret_cast<void*>(xid) : nullptr;
+
 #ifdef HAVE_VLC
-    if (IVideoPlayer* p = CreateVLCPlayer(window)) return p;
+    if (g_backendPref == "auto" || g_backendPref == "vlc") {
+        if (IVideoPlayer* p = CreateVLCPlayer(window)) return p;
+    }
 #endif
 #ifdef HAVE_FFMPEG
-    if (IVideoPlayer* p = CreateFFmpegPlayer(window)) return p;
+    if (g_backendPref == "auto" || g_backendPref == "ffmpeg") {
+        if (IVideoPlayer* p = CreateFFmpegPlayer(window)) return p;
+    }
 #endif
     return nullptr;
 }
@@ -845,11 +1131,20 @@ void HandleKey(SDL_Keycode key) {
     case SDLK_UP: if (g_player) g_player->SetVolume(g_player->Volume() + 0.1f); break;
     case SDLK_DOWN: if (g_player) g_player->SetVolume(g_player->Volume() - 0.1f); break;
     case SDLK_m: if (g_player) g_player->SetMute(!g_player->Mute()); break;
+    case SDLK_n: PlayNext(); break;
+    case SDLK_p: PlayPrev(); break;
+    case SDLK_LEFTBRACKET: CycleRate(-1); break;
+    case SDLK_RIGHTBRACKET: CycleRate(1); break;
+    case SDLK_v: ToggleSubtitle(); break;
+    case SDLK_c: TakeSnapshot(); break;
+    case SDLK_t: ToggleAlwaysOnTop(); break;
+    case SDLK_s: ToggleSettings(); break;
     case SDLK_o: OpenFileDialog(); break;
     case SDLK_f:
     case SDLK_F11: ToggleFullscreen(); break;
     case SDLK_ESCAPE:
-        if (g_fullscreen) ToggleFullscreen();
+        if (g_settingsOpen) ToggleSettings();
+        else if (g_fullscreen) ToggleFullscreen();
         else { SDL_Event q; q.type = SDL_QUIT; SDL_PushEvent(&q); }
         break;
     default: break;
@@ -896,20 +1191,19 @@ int main(int argc, char* argv[]) {
     LayoutUi(g_winW, g_winH);
     EnsureTexture();
 
-    g_player = CreateBackend();
-    if (!g_player) {
-        std::fprintf(stderr, "Nenhum backend disponível\n");
-        SDL_DestroyWindow(g_window);
-        SDL_Quit();
-        return 1;
+    {
+        const settings::AppSettings s = settings::Load();
+        g_alwaysOnTop = s.alwaysOnTop;
+        if (g_alwaysOnTop) SDL_SetWindowAlwaysOnTop(g_window, SDL_TRUE);
     }
 
+    std::vector<std::string> initialFiles;
     for (int i = 1; i < argc; ++i) {
-        if (argv[i][0] != '-') {
-            OpenFile(argv[i]);
-            break;
-        }
+        if (argv[i][0] != '-') initialFiles.push_back(argv[i]);
     }
+    if (!initialFiles.empty()) OpenFiles(initialFiles, 0);
+
+    if (getenv("VIDEO_PLAYER_SETTINGS")) ToggleSettings();
 
     bool running = true;
     bool dirtyFull = true;
@@ -933,7 +1227,7 @@ int main(int argc, char* argv[]) {
                 }
                 break;
             case SDL_KEYDOWN:
-                HandleKey(e.key.keysym.sym);
+                if (!e.key.repeat) HandleKey(e.key.keysym.sym);
                 dirtyFull = true;
                 break;
             case SDL_MOUSEMOTION:
@@ -949,19 +1243,44 @@ int main(int argc, char* argv[]) {
                         g_hover = h;
                         dirtyBar = true;
                     }
+                    int row = -1;
+                    if (g_settingsOpen) {
+                        for (int i = 0; i < kSettingsRowCount; ++i) {
+                            if (PtIn(g_settingsRows[i], e.motion.x, e.motion.y)) {
+                                row = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (row != g_settingsHover) {
+                        g_settingsHover = row;
+                        dirtyFull = true;
+                    }
                 }
                 break;
             case SDL_MOUSEBUTTONDOWN:
                 if (e.button.button == SDL_BUTTON_LEFT) {
-                    const Hit h = HitTestControls(e.button.x, e.button.y);
-                    if (h == Hit::Seek) {
-                        g_dragSeek = true;
-                        SeekToX(e.button.x);
-                    } else if (h == Hit::Volume) {
-                        g_dragVolume = true;
-                        if (g_player) g_player->SetVolume(VolumeAt(e.button.x));
-                    } else if (h != Hit::Nothing) {
-                        DoAction(h);
+                    bool handled = false;
+                    if (g_settingsOpen) {
+                        for (int i = 0; i < kSettingsRowCount; ++i) {
+                            if (PtIn(g_settingsRows[i], e.button.x, e.button.y)) {
+                                SettingsClick(i);
+                                handled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!handled) {
+                        const Hit h = HitTestControls(e.button.x, e.button.y);
+                        if (h == Hit::Seek) {
+                            g_dragSeek = true;
+                            SeekToX(e.button.x);
+                        } else if (h == Hit::Volume) {
+                            g_dragVolume = true;
+                            if (g_player) g_player->SetVolume(VolumeAt(e.button.x));
+                        } else if (h != Hit::Nothing) {
+                            DoAction(h);
+                        }
                     }
                     dirtyFull = true;
                 }
@@ -990,6 +1309,17 @@ int main(int argc, char* argv[]) {
         if (g_player) g_player->Render();
 
         const Uint32 now = SDL_GetTicks();
+
+        // fim do vídeo: avança a playlist (ou limpa a retomada)
+        if (g_player && g_player->AtEnd()) {
+            if (!g_filePath.empty()) settings::SaveResume(Utf8ToWide(g_filePath), 0.0);
+            if (g_playlist.size() > 1) PlayNext();
+        } else if (g_player && g_player->IsPlaying() && now - g_lastResumeSave >= 15000 &&
+                   !g_filePath.empty()) {
+            g_lastResumeSave = now;
+            settings::SaveResume(Utf8ToWide(g_filePath), g_player->Position());
+        }
+
         if (g_player && g_player->IsPlaying() && now - lastProgress >= 100) {
             lastProgress = now;
             dirtyBar = true;
@@ -1004,6 +1334,9 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (g_player && !g_filePath.empty()) {
+        settings::SaveResume(Utf8ToWide(g_filePath), g_player->Position());
+    }
     delete g_player;
     g_player = nullptr;
 

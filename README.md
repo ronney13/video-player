@@ -37,8 +37,14 @@ Escolha automática (libVLC → FFmpeg → Media Foundation) ou forçada com
 
 ### Controles
 - Play/pause, seek ±5s, início, volume, mudo, abrir arquivo, tela cheia
+- **Playlist**: vários vídeos em sequência (próximo/anterior) com avanço automático
+- **Retomar posição**: continua de onde parou em cada vídeo (últimos 100)
+- **Velocidade**: 0,5x a 2x (backend com suporte)
+- **Legendas externas**: carrega .srt/.vtt/.ass e liga/desliga
+- **Captura de frame**: salva o quadro atual ao lado do vídeo
+- **Sempre no topo**
 - Arrastar-e-soltar vídeo na janela
-- Linha de comando: `video_player.exe "filme.mkv"`
+- Linha de comando: `video_player.exe "filme.mkv" [outro.mkv ...]`
 - Filtro da caixa de abrir com 19 extensões (MP4, M4V, MKV, AVI, MOV, WMV, ASF,
   WebM, MPG, MPEG, M2TS, MTS, TS, 3GP, 3G2, FLV, OGV, VOB, DIVX)
 
@@ -47,7 +53,8 @@ Escolha automática (libVLC → FFmpeg → Media Foundation) ou forçada com
 - Atualizações automáticas on/off
 - Avisar antes de instalar atualização
 - Associar arquivos de vídeo
-- Salvos em `%APPDATA%\VideoPlayer\settings.ini`
+- Sempre no topo
+- Salvos em `%APPDATA%\VideoPlayer\settings.ini` (Linux: `~/.config/video-player`)
 
 ### Associação de arquivos
 - Registra o app para abrir vídeos (ProgID, "Abrir com" e Capabilities)
@@ -168,6 +175,11 @@ Requer Inno Setup 6 e WiX v5 (opcionais, cada um gera seu formato).
 | Home | Voltar ao início |
 | ↑ / ↓ | Volume |
 | M | Mudo |
+| N / P | Próximo / anterior da playlist |
+| [ / ] | Velocidade -/+ |
+| V | Carregar/toggle legenda |
+| C | Capturar frame |
+| T | Sempre no topo |
 | S | Ajustes |
 | D | Registrar associações e abrir "Aplicativos padrão" |
 | O | Abrir arquivo |

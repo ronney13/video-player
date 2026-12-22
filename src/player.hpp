@@ -27,6 +27,25 @@ public:
     virtual void SetMute(bool mute) = 0;
     virtual bool Mute() const = 0;
 
+    // velocidade (1.0 = normal)
+    virtual bool SupportsRate() const { return false; }
+    virtual void SetRate(float /*rate*/) {}
+    virtual float Rate() const { return 1.0f; }
+
+    // legendas externas
+    virtual bool SupportsSubtitles() const { return false; }
+    virtual bool AddSubtitle(const std::wstring& /*path*/) { return false; }
+    virtual void SetSubtitleVisible(bool /*visible*/) {}
+    virtual bool SubtitleVisible() const { return false; }
+
+    // captura do frame atual (salva em arquivo)
+    virtual bool SupportsSnapshot() const { return false; }
+    virtual bool TakeSnapshot(const std::wstring& /*path*/) { return false; }
+    virtual const wchar_t* SnapshotExtension() const { return L"png"; }
+
+    // fim da mídia (para avançar a playlist)
+    virtual bool AtEnd() const { return false; }
+
     // Desenha o frame mais recente (só o backend FFmpeg precisa; os outros
     // renderizam sozinhos na janela).
     virtual void Render() {}

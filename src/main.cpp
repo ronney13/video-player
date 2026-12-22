@@ -36,6 +36,7 @@
 #include <cwchar>
 #include <string>
 #include <vector>
+#include <vector>
 
 using namespace Gdiplus;
 
@@ -58,12 +59,17 @@ HWND g_videoHwnd = nullptr;
 IVideoPlayer* g_player = nullptr;
 std::wstring g_fileName;
 std::wstring g_currentPath;
+std::vector<std::wstring> g_playlist;
+int g_playlistIndex = -1;
+bool g_subtitleLoaded = false;
+bool g_alwaysOnTop = false;
+ULONGLONG g_lastResumeSave = 0;
 
 settings::AppSettings g_settings;
 Backend g_backendPref = Backend::Auto;
 bool g_settingsOpen = false;
 int g_settingsHover = -1;
-constexpr int kSettingsRowCount = 5;
+constexpr int kSettingsRowCount = 6;
 
 bool g_fullscreen = false;
 RECT g_savedRect{};
@@ -310,8 +316,18 @@ void TogglePlay() {
     else g_player->Play();
 }
 
-void OpenFile(const std::wstring& path) {
-    if (path.empty()) return;
+void PlayIndex(int index, bool resume = true) {
+    if (g_playlist.empty()) return;
+
+    // salva a posição do vídeo atual antes de trocar
+    if (g_player && !g_currentPath.empty()) {
+        settings::SaveResume(g_currentPath, g_player->Position());
+    }
+
+    const int size = static_cast<int>(g_playlist.size());
+    g_playlistIndex = ((index % size) + size) % size;
+    const std::wstring& path = g_playlist[static_cast<size_t>(g_playlistIndex)];
+
     if (!EnsurePlayer()) {
         MessageBoxW(g_hwnd, L"Nenhum backend de reprodução disponível.",
                     L"Video Player", MB_ICONERROR);
@@ -324,13 +340,102 @@ void OpenFile(const std::wstring& path) {
                     L"Video Player", MB_ICONERROR);
         return;
     }
+
     g_fileName = PathFindFileNameW(path.c_str());
     g_currentPath = path;
+    g_subtitleLoaded = false;
     UpdateCaption();
+
+    if (resume) {
+        const double pos = settings::LoadResume(path);
+        const double dur = g_player->Duration();
+        if (pos > 3.0 && (dur <= 0.0 || pos < dur - 3.0)) g_player->SeekTo(pos);
+    }
+}
+
+void OpenFiles(const std::vector<std::wstring>& files, size_t startIndex) {
+    if (files.empty()) return;
+    g_playlist = files;
+    PlayIndex(static_cast<int>(startIndex));
+}
+
+void OpenFile(const std::wstring& path) {
+    if (path.empty()) return;
+    OpenFiles({ path }, 0);
+}
+
+void PlayNext() {
+    if (g_playlist.size() > 1) PlayIndex(g_playlistIndex + 1);
+}
+
+void PlayPrev() {
+    if (g_playlist.size() > 1) PlayIndex(g_playlistIndex - 1);
+}
+
+void ToggleAlwaysOnTop() {
+    g_alwaysOnTop = !g_alwaysOnTop;
+    SetWindowPos(g_hwnd, g_alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+                 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+void CycleRate(int direction) {
+    static const float rates[] = { 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f };
+    if (!g_player || !g_player->SupportsRate()) return;
+    const float cur = g_player->Rate();
+    int idx = 2;
+    for (int i = 0; i < 7; ++i) {
+        if (std::abs(rates[i] - cur) < 0.01f) {
+            idx = i;
+            break;
+        }
+    }
+    idx = std::clamp(idx + direction, 0, 6);
+    g_player->SetRate(rates[idx]);
+}
+
+void ToggleSubtitle() {
+    if (!g_player || !g_player->SupportsSubtitles()) return;
+    if (g_subtitleLoaded) {
+        g_player->SetSubtitleVisible(!g_player->SubtitleVisible());
+        return;
+    }
+    wchar_t buf[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = L"Legendas\0*.srt;*.vtt;*.ass;*.ssa;*.sub\0Todos os arquivos\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    if (GetOpenFileNameW(&ofn)) g_subtitleLoaded = g_player->AddSubtitle(buf);
+}
+
+void TakeSnapshot() {
+    if (!g_player || !g_player->SupportsSnapshot() || g_currentPath.empty()) return;
+
+    std::wstring dir = g_currentPath;
+    std::wstring base = dir;
+    const size_t slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        base = dir.substr(slash + 1);
+        dir = dir.substr(0, slash);
+    } else {
+        dir = L".";
+    }
+    const size_t dot = base.find_last_of(L'.');
+    if (dot != std::wstring::npos) base = base.substr(0, dot);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t file[1024] = L"";
+    swprintf_s(file, L"%s\\%s_%04d%02d%02d_%02d%02d%02d.%s",
+               dir.c_str(), base.c_str(), st.wYear, st.wMonth, st.wDay, st.wHour,
+               st.wMinute, st.wSecond, g_player->SnapshotExtension());
+    g_player->TakeSnapshot(file);
 }
 
 void OpenFileDialog() {
-    wchar_t buf[MAX_PATH] = L"";
+    std::vector<wchar_t> buf(32768, 0);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = g_hwnd;
@@ -339,10 +444,25 @@ void OpenFileDialog() {
         L"*.mp4;*.m4v;*.mkv;*.avi;*.mov;*.wmv;*.asf;*.webm;*.mpg;*.mpeg;"
         L"*.m2ts;*.mts;*.ts;*.3gp;*.3g2;*.flv;*.ogv;*.vob;*.divx\0"
         L"Todos os arquivos\0*.*\0";
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
-    if (GetOpenFileNameW(&ofn)) OpenFile(buf);
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_ALLOWMULTISELECT;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    // "dir\0file1\0file2\0\0" ou "caminho completo\0"
+    std::vector<std::wstring> files;
+    const wchar_t* p = buf.data();
+    const std::wstring dir = p;
+    p += dir.size() + 1;
+    if (*p == 0) {
+        files.push_back(dir);
+    } else {
+        while (*p) {
+            files.push_back(dir + L"\\" + p);
+            p += wcslen(p) + 1;
+        }
+    }
+    OpenFiles(files, 0);
 }
 
 void ApplyDwmAttributes(HWND hwnd) {
@@ -701,6 +821,17 @@ void DrawTitleRow(Graphics& g) {
         title += L"  ·  ";
         title += FromUtf8(g_player->Name());
     }
+    if (g_playlist.size() > 1) {
+        wchar_t pb[32];
+        swprintf_s(pb, L"  (%d/%d)", g_playlistIndex + 1,
+                   static_cast<int>(g_playlist.size()));
+        title += pb;
+    }
+    if (g_player && g_player->SupportsRate() && std::abs(g_player->Rate() - 1.0f) > 0.01f) {
+        wchar_t rb[32];
+        swprintf_s(rb, L"  ·  %.2gx", g_player->Rate());
+        title += rb;
+    }
 
     StringFormat fmt;
     fmt.SetTrimming(StringTrimmingEllipsisCharacter);
@@ -780,6 +911,7 @@ std::wstring SettingsRowLabel(int row) {
     case 1: return L"Atualizações automáticas";
     case 2: return L"Avisar antes de instalar";
     case 3: return L"Associar arquivos de vídeo";
+    case 4: return L"Sempre no topo";
     default: return L"Fechar";
     }
 }
@@ -790,6 +922,7 @@ std::wstring SettingsRowValue(int row) {
     case 1: return g_settings.autoUpdate ? L"Ligadas" : L"Desligadas";
     case 2: return g_settings.updatePrompt ? L"Sim" : L"Não";
     case 3: return L"Abrir configurações do Windows  ›";
+    case 4: return g_alwaysOnTop ? L"Sim" : L"Não";
     default: return L"Esc";
     }
 }
@@ -1055,6 +1188,13 @@ void HandleKey(UINT vk) {
     case 'M': if (g_player) g_player->SetMute(!g_player->Mute()); break;
     case 'S': ToggleSettings(); break;
     case 'D': assoc::Register(); assoc::OpenDefaultApps(); break;
+    case 'N': PlayNext(); break;
+    case 'P': PlayPrev(); break;
+    case '[': CycleRate(-1); break;
+    case ']': CycleRate(1); break;
+    case 'V': ToggleSubtitle(); break;
+    case 'C': TakeSnapshot(); break;
+    case 'T': ToggleAlwaysOnTop(); break;
     case 'O': OpenFileDialog(); break;
     case 'F':
     case VK_F11: ToggleFullscreen(); break;
@@ -1200,6 +1340,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == kTimerRender) {
             if (g_player) g_player->Render();
             ++g_timerTicks;
+
+            // fim do vídeo: avança a playlist (ou limpa a retomada)
+            if (g_player && g_player->AtEnd()) {
+                if (!g_currentPath.empty()) settings::SaveResume(g_currentPath, 0.0);
+                if (g_playlist.size() > 1) PlayNext();
+            } else if (g_player && g_player->IsPlaying() &&
+                       GetTickCount64() - g_lastResumeSave > 15000 && !g_currentPath.empty()) {
+                g_lastResumeSave = GetTickCount64();
+                settings::SaveResume(g_currentPath, g_player->Position());
+            }
+
             if (g_timerTicks % 10 == 0 && g_layout.visible && g_player &&
                 g_player->IsPlaying()) {
                 InvalidateRect(hwnd, &g_layout.bar, FALSE);
@@ -1306,10 +1457,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DROPFILES: {
         auto drop = reinterpret_cast<HDROP>(wp);
-        wchar_t path[MAX_PATH] = L"";
-        DragQueryFileW(drop, 0, path, MAX_PATH);
+        const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        std::vector<std::wstring> files;
+        for (UINT i = 0; i < count; ++i) {
+            wchar_t path[MAX_PATH] = L"";
+            DragQueryFileW(drop, i, path, MAX_PATH);
+            if (path[0]) files.push_back(path);
+        }
         DragFinish(drop);
-        if (path[0]) OpenFile(path);
+        if (!files.empty()) OpenFiles(files, 0);
         return 0;
     }
 
@@ -1346,6 +1502,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_CLOSE:
+        if (g_player && !g_currentPath.empty()) {
+            settings::SaveResume(g_currentPath, g_player->Position());
+        }
         DestroyWindow(hwnd);
         return 0;
 
@@ -1448,6 +1607,11 @@ void SettingsClick(int row) {
     case 3:
         assoc::Register();
         assoc::OpenDefaultApps();
+        break;
+    case 4:
+        ToggleAlwaysOnTop();
+        g_settings.alwaysOnTop = g_alwaysOnTop;
+        settings::Save(g_settings);
         break;
     default:
         ToggleSettings();
@@ -1577,8 +1741,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     // ---- argumentos ----
     g_settings = settings::Load();
+    g_alwaysOnTop = g_settings.alwaysOnTop;
+    if (g_alwaysOnTop) {
+        SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
     Backend pref = ParseBackend(g_settings.backend);
-    std::wstring initialFile;
+    std::vector<std::wstring> initialFiles;
     std::wstring updateUrl = updater::kManifestUrl;
     bool autoUpdate = g_settings.autoUpdate;
     bool silentUpdate = !g_settings.updatePrompt;
@@ -1594,7 +1764,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
             else if (a == L"--no-update") autoUpdate = false;
             else if (a == L"--update-prompt") silentUpdate = false;
             else if (a == L"--check-update") checkUpdateOnly = true;
-            else if (initialFile.empty()) initialFile = a;
+            else initialFiles.push_back(a);
         }
         LocalFree(argv);
     }
@@ -1602,7 +1772,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     g_backendPref = pref;
 
     SetTimer(g_hwnd, kTimerRender, 10, nullptr);
-    if (!initialFile.empty()) OpenFile(initialFile);
+    if (!initialFiles.empty()) OpenFiles(initialFiles, 0);
     UpdateCaption();
 
     if (checkUpdateOnly) {

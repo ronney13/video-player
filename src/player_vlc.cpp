@@ -149,6 +149,45 @@ public:
 
     bool Mute() const override { return m_mute; }
 
+    bool SupportsRate() const override { return true; }
+    void SetRate(float rate) override {
+        if (m_mp) libvlc_media_player_set_rate(m_mp, rate);
+    }
+    float Rate() const override {
+        return m_mp ? libvlc_media_player_get_rate(m_mp) : 1.0f;
+    }
+
+    bool SupportsSubtitles() const override { return true; }
+    bool AddSubtitle(const std::wstring& path) override {
+        if (!m_mp) return false;
+        const std::string utf8 = ToUtf8(path);
+        return libvlc_media_player_add_slave(
+                   m_mp, libvlc_media_slave_type_subtitle, utf8.c_str(), true) == 0;
+    }
+    void SetSubtitleVisible(bool visible) override {
+        if (!m_mp) return;
+        if (visible) {
+            if (m_spuId >= 0) libvlc_video_set_spu(m_mp, m_spuId);
+        } else {
+            m_spuId = libvlc_video_get_spu(m_mp);
+            libvlc_video_set_spu(m_mp, -1);
+        }
+    }
+    bool SubtitleVisible() const override {
+        return m_mp && libvlc_video_get_spu(m_mp) >= 0;
+    }
+
+    bool SupportsSnapshot() const override { return true; }
+    bool TakeSnapshot(const std::wstring& path) override {
+        if (!m_mp) return false;
+        const std::string utf8 = ToUtf8(path);
+        return libvlc_video_take_snapshot(m_mp, 0, utf8.c_str(), 0, 0) == 0;
+    }
+
+    bool AtEnd() const override {
+        return m_mp && libvlc_media_player_get_state(m_mp) == libvlc_Ended;
+    }
+
 private:
     int VolumeToVlc() const { return static_cast<int>(m_volume * 100.0f + 0.5f); }
 
@@ -158,6 +197,7 @@ private:
     libvlc_media_t* m_media = nullptr;
     float m_volume = 1.0f;
     bool m_mute = false;
+    int m_spuId = -1;
 };
 
 }  // namespace

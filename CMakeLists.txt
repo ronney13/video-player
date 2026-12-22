@@ -116,7 +116,7 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2 SDL2_ttf)
 pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
 
-add_executable(video_player src/main_linux.cpp)
+add_executable(video_player src/main_linux.cpp src/settings.cpp)
 target_compile_definitions(video_player PRIVATE APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(video_player PRIVATE PkgConfig::SDL2 PkgConfig::X11)
 target_compile_options(video_player PRIVATE -Wall -Wextra)

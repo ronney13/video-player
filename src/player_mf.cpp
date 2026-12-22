@@ -81,6 +81,7 @@ public:
         m_duration = 0.0;
         m_base = 0.0;
         m_tracking = false;
+        m_ended = false;
 
         // Criação síncrona + controles fora do callback (ver comentário no topo).
         IMFPMediaItem* item = nullptr;
@@ -172,6 +173,18 @@ public:
         return false;
     }
 
+    bool SupportsRate() const override { return true; }
+    void SetRate(float rate) override {
+        if (m_player) m_player->SetRate(rate);
+    }
+    float Rate() const override {
+        float r = 1.0f;
+        if (m_player && SUCCEEDED(m_player->GetRate(&r))) return r;
+        return 1.0f;
+    }
+
+    bool AtEnd() const override { return m_ended; }
+
     // Chamado pelo callback do MFPlay: só observa, nunca mexe no player.
     void OnEvent(MFP_EVENT_HEADER* e) {
         if (!e) return;
@@ -189,9 +202,13 @@ public:
             }
             break;
         case MFP_EVENT_TYPE_STOP:
+            m_base = 0.0;
+            m_tracking = false;
+            break;
         case MFP_EVENT_TYPE_PLAYBACK_ENDED:
             m_base = 0.0;
             m_tracking = false;
+            m_ended = true;
             break;
         case MFP_EVENT_TYPE_POSITION_SET:
             m_anchor = GetTickCount64();
@@ -220,6 +237,7 @@ private:
     double m_base = 0.0;       // posição na última âncora
     ULONGLONG m_anchor = 0;    // GetTickCount64() na âncora
     bool m_tracking = false;   // true enquanto reproduzindo
+    bool m_ended = false;
 };
 
 void STDMETHODCALLTYPE PlayerCallback::OnMediaPlayerEvent(MFP_EVENT_HEADER* e) {
