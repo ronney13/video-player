@@ -13,6 +13,9 @@
   <img src="docs/screenshot-dark.png" width="49%" alt="Tema escuro">
   <img src="docs/screenshot-light.png" width="49%" alt="Tema claro">
 </p>
+<p align="center">
+  <img src="docs/screenshot-settings.png" width="70%" alt="Painel de ajustes">
+</p>
 
 ## ✨ Recursos
 
@@ -82,7 +85,7 @@ Escolha automática (libVLC → FFmpeg → Media Foundation) ou forçada com
 | — Fedora e derivados (`.rpm`) | ✅ |
 | — AppImage (qualquer distro) | ✅ |
 | — Arch Linux | ✅ PKGBUILD |
-| — Flatpak | 🚧 manifesto pronto (`packaging/`) |
+| — Flatpak | ✅ `.flatpak` (`packaging/`) |
 
 No Linux a interface é desenhada via SDL2 e o vídeo é embutido numa janela X11
 filha (funciona em X11 e via XWayland). Backends no Linux: libVLC e FFmpeg.
