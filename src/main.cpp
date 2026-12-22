@@ -410,8 +410,35 @@ void ToggleSubtitle() {
     if (GetOpenFileNameW(&ofn)) g_subtitleLoaded = g_player->AddSubtitle(buf);
 }
 
-void TakeSnapshot() {
-    if (!g_player || !g_player->SupportsSnapshot() || g_currentPath.empty()) return;
+std::wstring VersionFromInstaller(const std::wstring& path) {
+    const std::wstring name = PathFindFileNameW(path.c_str());
+    const size_t start = name.find(L"Setup-");
+    const size_t end = name.rfind(L'.');
+    if (start == std::wstring::npos || end == std::wstring::npos || end <= start) return L"";
+    return name.substr(start + 6, end - start - 6);
+}
+
+// Balão na bandeja mostrando que está atualizando.
+void ShowUpdateBalloon(const std::wstring& version) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_INFO | NIF_TIP;
+    nid.hIcon = static_cast<HICON>(LoadImageW(
+        GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));
+    wcscpy_s(nid.szTip, L"Video Player");
+    wcscpy_s(nid.szInfoTitle, L"Atualização do Video Player");
+    const std::wstring text =
+        version.empty() ? L"Instalando a nova versão - o app vai reabrir."
+                        : L"Atualizando para a versão " + version + L" - o app vai reabrir.";
+    wcscpy_s(nid.szInfo, text.c_str());
+    nid.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+void TakeSnapshot() {    if (!g_player || !g_player->SupportsSnapshot() || g_currentPath.empty()) return;
 
     std::wstring dir = g_currentPath;
     std::wstring base = dir;
@@ -1480,6 +1507,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case updater::kMsgUpdateSilent: {
         const std::wstring installer = updater::TakeInstallerPath();
         if (!installer.empty()) {
+            ShowUpdateBalloon(VersionFromInstaller(installer));
+            Sleep(2500);  // deixa o balão aparecer antes de fechar
             ShellExecuteW(nullptr, L"open", installer.c_str(),
                           L"/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /SUPPRESSMSGBOXES /RELAUNCH=1",
                           nullptr, SW_SHOWNORMAL);
