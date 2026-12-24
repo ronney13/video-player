@@ -6,7 +6,7 @@
 ; Resultado: dist\VideoPlayerSetup.exe
 
 #define MyAppName "Video Player"
-#define MyAppVersion "0.3.7"
+#define MyAppVersion "0.3.8"
 #define MyAppExeName "video_player.exe"
 
 [Setup]

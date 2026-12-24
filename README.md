@@ -25,7 +25,7 @@ Full-featured C++ video player for Windows 11 and Linux with liquid-glass UI, 3 
 - **No painel de ajustes**: Linha "Tema de Natal" adicionada na linha 5
 
 ## Versão
-- 0.3.7 (sincronizada em `CMakeLists.txt`, `src/updater.hpp`, `installer/VideoPlayerSetup.iss`, `installer/VideoPlayer.wxs`)
+- 0.3.8 (sincronizada em `CMakeLists.txt`, `src/updater.hpp`, `installer/VideoPlayerSetup.iss`, `installer/VideoPlayer.wxs`)
 
 ## Build & Install
 - **Windows**: Build with MSVC/BuildTools + CMake; installers via Inno Setup + WiX
