@@ -122,10 +122,15 @@ else()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED IMPORTED_TARGET sdl2 SDL2_ttf)
 pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11)
+pkg_check_modules(XEXT IMPORTED_TARGET xext)
 
 add_executable(video_player src/main_linux.cpp src/settings.cpp)
 target_compile_definitions(video_player PRIVATE APP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(video_player PRIVATE PkgConfig::SDL2 PkgConfig::X11)
+if(XEXT_FOUND)
+    target_link_libraries(video_player PRIVATE PkgConfig::XEXT)
+    target_compile_definitions(video_player PRIVATE HAVE_XSHAPE=1)
+endif()
 target_compile_options(video_player PRIVATE -Wall -Wextra)
 
 # libVLC do sistema

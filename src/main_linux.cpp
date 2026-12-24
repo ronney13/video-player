@@ -16,6 +16,9 @@
 #include <SDL_syswm.h>
 #include <SDL_ttf.h>
 #include <X11/Xlib.h>
+#ifdef HAVE_XSHAPE
+#include <X11/extensions/shape.h>
+#endif
 
 #include "player.hpp"
 #include "settings.hpp"
@@ -39,6 +42,12 @@ namespace {
 constexpr int kMargin = 12;
 constexpr int kBarHeight = 92;
 constexpr float kBarRadius = 18.0f;
+// layout flutuante estilo YouTube (overlay sobre o vídeo)
+constexpr int kTopScrimH = 68;
+constexpr int kBottomScrimH = 104;
+constexpr int kProgressH = 4;
+constexpr int kProgressHoverH = 6;
+constexpr Uint32 kHoverTimeoutMs = 2400;
 
 constexpr uint32_t kWindowBg = 0xFF0C0C10;
 constexpr uint32_t kPanelTop = 0xD6282A38;
@@ -78,6 +87,10 @@ SDL_Rect g_settingsRows[kSettingsRowCount]{};
 // definidas mais abaixo
 void Redraw(bool barOnly);
 void ToggleSettings();
+void RenderOverlay();
+void PositionOverlay();
+void UpdateControlsVisibility();
+void ShowControls();
 IVideoPlayer* CreateBackend();
 
 struct X11Video {
@@ -93,22 +106,45 @@ TTF_Font* g_fontSmall = nullptr;
 
 bool g_fullscreen = false;
 
-enum class Hit { Nothing, Play, Open, Fullscreen, Close, Seek, Volume };
+enum class Hit { Nothing, Play, Next, Open, Settings, Fullscreen, Minimize, Close, Seek, Volume, CenterPlay };
 Hit g_hover = Hit::Nothing;
 bool g_dragSeek = false;
 bool g_dragVolume = false;
+bool g_controlsShown = true;
+Uint32 g_lastActivity = 0;
 
 struct UiLayout {
     SDL_Rect bar{};
+    SDL_Rect top{};
+    SDL_Rect bottom{};
+    SDL_Rect title{};
+    SDL_Rect video{};
     SDL_Rect play{};
+    SDL_Rect next{};
     SDL_Rect open{};
+    SDL_Rect settings{};
     SDL_Rect fullscreen{};
+    SDL_Rect minimize{};
     SDL_Rect close{};
     SDL_Rect seek{};
     SDL_Rect volume{};
+    SDL_Rect centerPlay{};
     bool visible = true;
 };
 UiLayout g_layout;
+
+// janela de overlay X11 (override-redirect, ARGB 32 bits) sobre o vídeo
+bool g_overlayMode = false;
+Display* g_ovlDisplay = nullptr;  // conexão própria (não disputa a fila do SDL)
+Visual* g_ovlVisual = nullptr;
+Window g_ovlWin = 0;
+Colormap g_ovlColormap = 0;
+GC g_ovlGc = nullptr;
+XImage* g_ovlImage = nullptr;
+int g_ovlW = 0;
+int g_ovlH = 0;
+Uint32 g_pendingClickAt = 0;  // clique simples aguardando (toggle play)
+Uint32 g_lastClickAt = 0;     // último clique vazio (duplo clique = tela cheia)
 
 // ---------------------------------------------------------------------------
 // Helpers de cor / texto
@@ -213,11 +249,23 @@ struct Canvas {
         const uint32_t a = (((c >> 24) & 255) * cov) / 255;
         if (!a) return;
         uint32_t& dst = px[static_cast<size_t>(y) * w + x];
+        const uint32_t da = (dst >> 24) & 255;
         const uint32_t ia = 255 - a;
-        const uint32_t r = (((c >> 16) & 255) * a + ((dst >> 16) & 255) * ia) / 255;
-        const uint32_t g = (((c >> 8) & 255) * a + ((dst >> 8) & 255) * ia) / 255;
-        const uint32_t b = ((c & 255) * a + (dst & 255) * ia) / 255;
-        dst = 0xFF000000 | (r << 16) | (g << 8) | b;
+        if (da == 255) {
+            const uint32_t r = (((c >> 16) & 255) * a + ((dst >> 16) & 255) * ia) / 255;
+            const uint32_t g = (((c >> 8) & 255) * a + ((dst >> 8) & 255) * ia) / 255;
+            const uint32_t b = ((c & 255) * a + (dst & 255) * ia) / 255;
+            dst = 0xFF000000 | (r << 16) | (g << 8) | b;
+            return;
+        }
+        // destino translúcido (canvas do overlay ARGB): composição src-over real
+        const uint32_t outA = a + da * ia / 255;
+        if (!outA) { dst = 0; return; }
+        const uint32_t kx = da * ia / 255;
+        const uint32_t r = (((c >> 16) & 255) * a + ((dst >> 16) & 255) * kx) / outA;
+        const uint32_t g = (((c >> 8) & 255) * a + ((dst >> 8) & 255) * kx) / outA;
+        const uint32_t b = ((c & 255) * a + (dst & 255) * kx) / outA;
+        dst = (outA << 24) | (r << 16) | (g << 8) | b;
     }
 
     static float RoundCov(float x, float y, float l, float t, float r, float b, float radius) {
@@ -256,6 +304,7 @@ struct Canvas {
 };
 
 Canvas g_canvas;
+Canvas g_ovlCanvas;  // ARGB transparente do overlay
 
 // ---------------------------------------------------------------------------
 // Blur (aurora atrás do vidro)
@@ -398,10 +447,37 @@ bool PtIn(const SDL_Rect& r, int x, int y) {
 
 void LayoutUi(int w, int h) {
     UiLayout L;
-    L.visible = !g_fullscreen;
 
     SDL_Rect video{ 0, 0, w, h };
-    if (!g_fullscreen) {
+    if (g_overlayMode) {
+        // vídeo ocupa a janela inteira; controles flutuam sobre ele
+        L.visible = !g_settingsOpen;
+        L.video = video;
+        L.top = { 0, 0, w, kTopScrimH };
+        L.bottom = { 0, h - kBottomScrimH, w, h };
+        L.title = { 18, 14, std::max(0, w - 110), 20 };
+        L.close = { w - 48, 10, 36, 36 };
+        L.minimize = { w - 90, 10, 36, 36 };
+
+        const int cy = h - 36;
+        L.play = { 16, cy - 20, 40, 40 };
+        L.next = { 68, cy - 14, 28, 28 };
+        L.volume = { 130, cy - 3, 72, 6 };
+
+        int x = w - 16;
+        auto rightBtn = [&](SDL_Rect& r) {
+            r = { x - 32, cy - 16, 32, 32 };
+            x -= 40;
+        };
+        rightBtn(L.fullscreen);
+        rightBtn(L.settings);
+        rightBtn(L.open);
+
+        const int ph = (g_hover == Hit::Seek || g_dragSeek) ? kProgressHoverH : kProgressH;
+        L.seek = { 0, h - ph, w, ph };
+        L.centerPlay = { w / 2 - 38, h / 2 - 38, 76, 76 };
+    } else if (!g_fullscreen) {
+        L.visible = true;
         L.bar = { kMargin, h - kMargin - kBarHeight, w - kMargin * 2, kBarHeight };
         video = { kMargin, kMargin, w - kMargin * 2, L.bar.y - 8 - kMargin };
 
@@ -423,6 +499,8 @@ void LayoutUi(int w, int h) {
         x -= 84 + 12;
 
         L.seek = { L.play.x + L.play.w + 18, cy - 3, x - 14, 6 };
+    } else {
+        L.visible = false;  // tela cheia sem overlay (fallback)
     }
 
     g_layout = L;
@@ -450,6 +528,7 @@ void LayoutUi(int w, int h) {
                           static_cast<unsigned>(g_x11.w), static_cast<unsigned>(g_x11.h));
         XFlush(g_x11.display);
     }
+    if (g_overlayMode) PositionOverlay();
 }
 
 // ---------------------------------------------------------------------------
@@ -628,28 +707,76 @@ float VolumeAt(int x) {
         std::clamp(static_cast<double>(x - g_layout.volume.x) / g_layout.volume.w, 0.0, 1.0));
 }
 
+bool ShouldShowControls() {
+    if (g_settingsOpen) return false;
+    if (!g_player || !g_player->IsPlaying()) return true;
+    if (g_dragSeek || g_dragVolume || g_hover != Hit::Nothing) return true;
+    return SDL_GetTicks() - g_lastActivity < kHoverTimeoutMs;
+}
+
+void UpdateControlsVisibility() {
+    const bool shown = ShouldShowControls();
+    if (shown != g_controlsShown) {
+        g_controlsShown = shown;
+        if (!shown) g_hover = Hit::Nothing;
+        RenderOverlay();
+    }
+}
+
+// marca atividade do mouse e mostra os controles (não usar no timer:
+// lá só UpdateControlsVisibility, senão o timeout nunca vence)
+void ShowControls() {
+    g_lastActivity = SDL_GetTicks();
+    UpdateControlsVisibility();
+}
+
 Hit HitTestControls(int x, int y) {
     if (!g_layout.visible) return Hit::Nothing;
-    if (PtIn(g_layout.play, x, y)) return Hit::Play;
-    if (PtIn(g_layout.open, x, y)) return Hit::Open;
-    if (PtIn(g_layout.fullscreen, x, y)) return Hit::Fullscreen;
-    if (PtIn(g_layout.close, x, y)) return Hit::Close;
-    SDL_Rect s = g_layout.seek;
-    s.y -= 8;
-    s.h += 16;
+    if (g_overlayMode) {
+        if (PtIn(g_layout.close, x, y)) return Hit::Close;
+        if (PtIn(g_layout.minimize, x, y)) return Hit::Minimize;
+    } else {
+        if (PtIn(g_layout.close, x, y)) return Hit::Close;
+    }
+
+    // a linha de progresso é sempre clicável (mesmo com os controles ocultos)
+    SDL_Rect s;
+    if (g_overlayMode) {
+        s = { 0, g_layout.video.h - 12, g_layout.video.w, 12 };
+    } else {
+        s = g_layout.seek;
+        s.y -= 8;
+        s.h += 16;
+    }
     if (PtIn(s, x, y)) return Hit::Seek;
+
+    if (g_overlayMode && !g_controlsShown) return Hit::Nothing;
+
+    if (PtIn(g_layout.play, x, y)) return Hit::Play;
+    if (g_overlayMode && PtIn(g_layout.next, x, y)) return Hit::Next;
+    if (PtIn(g_layout.open, x, y)) return Hit::Open;
+    if (g_overlayMode && PtIn(g_layout.settings, x, y)) return Hit::Settings;
+    if (PtIn(g_layout.fullscreen, x, y)) return Hit::Fullscreen;
     SDL_Rect v = g_layout.volume;
-    v.y -= 8;
-    v.h += 16;
+    v.y -= 10;
+    v.h += 20;
     if (PtIn(v, x, y)) return Hit::Volume;
+    if (g_overlayMode && (!g_player || !g_player->IsPlaying()) &&
+        PtIn(g_layout.centerPlay, x, y)) {
+        return Hit::CenterPlay;
+    }
     return Hit::Nothing;
 }
 
 void DoAction(Hit h) {
     switch (h) {
-    case Hit::Play: TogglePlay(); break;
+    case Hit::Play:
+    case Hit::CenterPlay: TogglePlay(); break;
+    case Hit::Next: PlayNext(); break;
     case Hit::Open: OpenFileDialog(); break;
+    case Hit::Settings: ToggleSettings(); break;
     case Hit::Fullscreen: ToggleFullscreen(); break;
+    case Hit::Minimize: SDL_MinimizeWindow(g_window); break;
     case Hit::Close: SDL_Event q; q.type = SDL_QUIT; SDL_PushEvent(&q); break;
     default: break;
     }
@@ -717,6 +844,15 @@ void ToggleSettings() {
         if (g_settingsOpen) XUnmapWindow(g_x11.display, g_x11.child);
         else XMapWindow(g_x11.display, g_x11.child);
         XFlush(g_x11.display);
+    }
+    if (g_overlayMode) {
+        if (g_settingsOpen) {
+            XUnmapWindow(g_x11.display, g_ovlWin);
+            XFlush(g_x11.display);
+        } else {
+            ShowControls();
+            PositionOverlay();
+        }
     }
     Redraw(false);
 }
@@ -821,7 +957,7 @@ void DrawPlayButton(Canvas& c, const SDL_Rect& r, bool playing, bool hover) {
     }
 }
 
-enum class IconKind { Open, Fullscreen, Close };
+enum class IconKind { Open, Fullscreen, Close, Settings, Minimize };
 
 void DrawIconButton(Canvas& c, const SDL_Rect& r, IconKind kind, bool hover) {    if (hover) c.FillRound(r.x, r.y, r.x + r.w, r.y + r.h, 8.0f, 0x24FFFFFF);
 
@@ -866,7 +1002,49 @@ void DrawIconButton(Canvas& c, const SDL_Rect& r, IconKind kind, bool hover) {  
         line(cx - s + 3, cy - s, cx + 1, cy - s);
         line(cx + 1, cy - s, cx + 3, cy - 2);
         break;
+    case IconKind::Minimize:
+        line(cx - s, cy, cx + s, cy);
+        break;
+    case IconKind::Settings: {
+        // engrenagem: aro circular + 6 raios + miolo
+        const float rad = static_cast<float>(s) * 0.72f;
+        for (int i = 0; i < 40; ++i) {
+            const float a0 = static_cast<float>(i) / 40.0f * 6.2831853f;
+            const int px = static_cast<int>(cx + std::cos(a0) * rad + 0.5f);
+            const int py = static_cast<int>(cy + std::sin(a0) * rad + 0.5f);
+            c.Blend(px, py, col);
+            c.Blend(px + 1, py, col, 90);
+        }
+        for (int k = 0; k < 6; ++k) {
+            const float a = static_cast<float>(k) / 6.0f * 6.2831853f + 0.26f;
+            line(static_cast<int>(cx + std::cos(a) * rad + 0.5f),
+                 static_cast<int>(cy + std::sin(a) * rad + 0.5f),
+                 static_cast<int>(cx + std::cos(a) * (rad + 2.5f) + 0.5f),
+                 static_cast<int>(cy + std::sin(a) * (rad + 2.5f) + 0.5f));
+        }
+        c.FillRound(cx - 1, cy - 1, cx + 2, cy + 2, 1.5f, col);
+        break;
     }
+    }
+}
+
+void DrawNextIcon(Canvas& c, const SDL_Rect& r, bool hover) {
+    const uint32_t col = hover ? 0xFFFFFFFF : kIconColor;
+    const int cx = r.x + r.w / 2;
+    const int cy = r.y + r.h / 2;
+    const int hw = 4;   // meia-largura do triângulo
+    const int hh = 6;   // meia-altura
+    // triângulo apontando para a direita
+    for (int y = cy - hh; y <= cy + hh; ++y) {
+        const float t = hh ? std::abs(static_cast<float>(y - cy)) / hh : 0.0f;
+        const int right = static_cast<int>(cx - 2 + (1.0f - t) * (hw * 2));
+        for (int x = cx - 2; x <= right; ++x) {
+            c.Blend(x, y, col);
+            c.Blend(x, y + 1, col, 90);
+        }
+    }
+    // barra vertical
+    c.FillRound(cx + hw - 1, cy - hh, cx + hw + 2, cy + hh, 1.0f, col);
 }
 
 void DrawSpeaker(Canvas& c, int cx, int cy, float vol, bool muted) {
@@ -893,6 +1071,116 @@ void DrawSpeaker(Canvas& c, int cx, int cy, float vol, bool muted) {
             c.Blend(x, cy + yd, kIconColor, 160);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Overlay flutuante (desenhado no canvas ARGB transparente)
+// ---------------------------------------------------------------------------
+void DrawScrim(Canvas& c, int y0, int hgt, int aTop, int aBottom) {
+    for (int y = y0; y < y0 + hgt; ++y) {
+        const float t = hgt > 1 ? static_cast<float>(y - y0) / (hgt - 1) : 0.0f;
+        const uint32_t a = static_cast<uint32_t>(aTop + (aBottom - aTop) * t + 0.5f);
+        const uint32_t col = (a << 24);
+        for (int x = 0; x < c.w; ++x) c.Blend(x, y, col);
+    }
+}
+
+void DrawOverlayProgress(Canvas& c, bool hovered) {
+    const int w = c.w, h = c.h;
+    const int ph = hovered ? kProgressHoverH : kProgressH;
+    const int y0 = h - ph;
+    for (int y = y0; y < h; ++y)
+        for (int x = 0; x < w; ++x) c.Blend(x, y, 0x50FFFFFF);
+
+    double pos = 0, dur = 0;
+    if (g_player) {
+        pos = g_player->Position();
+        dur = g_player->Duration();
+    }
+    const float frac =
+        dur > 0 ? static_cast<float>(std::clamp(pos / dur, 0.0, 1.0)) : 0.0f;
+    const int fillW = static_cast<int>(w * frac + 0.5f);
+    for (int x = 0; x < fillW; ++x) {
+        const uint32_t col = LerpColor(kAccentA, kAccentB, w ? static_cast<float>(x) / w : 0.0f);
+        for (int y = y0; y < h; ++y) c.Blend(x, y, col);
+    }
+
+    if (hovered) {
+        const float cx = static_cast<float>(fillW);
+        const float cy = static_cast<float>(y0) + ph / 2.0f;
+        for (int i = 10; i >= 1; --i) {
+            const float rad = 5.0f + static_cast<float>(i);
+            const uint8_t a = static_cast<uint8_t>((255 - i * 20) * 0.35f);
+            for (int y = static_cast<int>(cy - rad); y <= static_cast<int>(cy + rad); ++y) {
+                for (int x = static_cast<int>(cx - rad); x <= static_cast<int>(cx + rad); ++x) {
+                    const float dx = x - cx, dy = y - cy;
+                    if (std::sqrt(dx * dx + dy * dy) <= rad)
+                        c.Blend(x, y, (static_cast<uint32_t>(a) << 24) | (kAccentA & 0xFFFFFF));
+                }
+            }
+        }
+        const int kx = static_cast<int>(cx + 0.5f), ky = static_cast<int>(cy + 0.5f);
+        c.FillRound(kx - 6, ky - 6, kx + 7, ky + 7, 6.5f, 0xFFFFFFFF);
+    }
+}
+
+void DrawOverlayTitle(Canvas& c) {
+    std::string title = g_fileName.empty() ? "Video Player" : g_fileName;
+    if (g_loading) title = "Abrindo " + g_loadingName + "…";
+    const int maxW = g_layout.title.w;
+    if (g_fontBold && maxW > 0) {
+        int tw = 0;
+        TTF_SizeUTF8(g_fontBold, title.c_str(), &tw, nullptr);
+        while (tw > maxW && title.size() > 4) {
+            title.pop_back();
+            TTF_SizeUTF8(g_fontBold, title.c_str(), &tw, nullptr);
+        }
+        if (tw > maxW) title += "…";
+    }
+    DrawText(c, g_fontBold, title, 18, 17, 0xFFFFFFFF);
+}
+
+void DrawOverlay(Canvas& c) {
+    c.Resize(g_winW, g_winH);
+    c.Clear(0x00000000);
+
+    const bool shown = ShouldShowControls();
+    if (shown) {
+        DrawScrim(c, 0, kTopScrimH, 175, 0);
+        DrawScrim(c, g_layout.bottom.y, g_layout.bottom.h, 0, 215);
+
+        DrawOverlayTitle(c);
+        DrawIconButton(c, g_layout.minimize, IconKind::Minimize, g_hover == Hit::Minimize);
+        DrawIconButton(c, g_layout.close, IconKind::Close, g_hover == Hit::Close);
+
+        const bool playing = g_player && g_player->IsPlaying();
+        DrawPlayButton(c, g_layout.play, playing, g_hover == Hit::Play);
+        DrawNextIcon(c, g_layout.next, g_hover == Hit::Next);
+
+        {
+            const float vol = g_player ? g_player->Volume() : 1.0f;
+            const bool muted = g_player && g_player->Mute();
+            DrawSpeaker(c, g_layout.volume.x - 16, g_layout.volume.y + g_layout.volume.h / 2,
+                        vol, muted);
+            DrawGlassPill(c, g_layout.volume, 3.0f, vol);
+            if (g_hover == Hit::Volume || g_dragVolume) {
+                DrawGlassKnob(c, g_layout.volume.x + g_layout.volume.w * vol,
+                              g_layout.volume.y + g_layout.volume.h / 2, 12.0f);
+            }
+        }
+
+        DrawIconButton(c, g_layout.open, IconKind::Open, g_hover == Hit::Open);
+        DrawIconButton(c, g_layout.settings, IconKind::Settings, g_hover == Hit::Settings);
+        DrawIconButton(c, g_layout.fullscreen, IconKind::Fullscreen,
+                       g_hover == Hit::Fullscreen);
+
+        if (g_player && !playing) {
+            DrawPlayButton(c, g_layout.centerPlay, false, g_hover == Hit::CenterPlay);
+        }
+    }
+
+    // linha de progresso fina, sempre visível
+    DrawOverlayProgress(c, shown && (g_hover == Hit::Seek || g_dragSeek));
 }
 
 void DrawBar(Canvas& c) {
@@ -1054,7 +1342,7 @@ void Redraw(bool barOnly) {
     g_canvas.Resize(g_winW, g_winH);
 
     SDL_Rect dirty{ 0, 0, g_winW, g_winH };
-    if (barOnly && g_layout.visible && !g_settingsOpen) {
+    if (barOnly && !g_overlayMode && g_layout.visible && !g_settingsOpen) {
         // repinta só a região da barra (com margem para a sombra)
         dirty = { g_layout.bar.x - 8, g_layout.bar.y - 8,
                   g_layout.bar.w + 16, g_layout.bar.h + 20 };
@@ -1070,7 +1358,7 @@ void Redraw(bool barOnly) {
         DrawBar(g_canvas);
     } else {
         g_canvas.Clear(kWindowBg);
-        if (g_layout.visible) DrawBar(g_canvas);
+        if (!g_overlayMode && g_layout.visible) DrawBar(g_canvas);
         if (g_settingsOpen) DrawSettings(g_canvas);
     }
 
@@ -1114,6 +1402,239 @@ bool CreateVideoWindow(SDL_Window* win) {
     XMapWindow(g_x11.display, g_x11.child);
     XFlush(g_x11.display);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Janela de overlay X11 (ARGB, override-redirect) sobre o vídeo
+// ---------------------------------------------------------------------------
+void EnsureOverlayImage(int w, int h) {
+    if (g_ovlImage && g_ovlW == w && g_ovlH == h) return;
+    if (g_ovlImage) {
+        XDestroyImage(g_ovlImage);  // libera também o buffer (malloc nosso)
+        g_ovlImage = nullptr;
+    }
+    g_ovlW = w;
+    g_ovlH = h;
+    if (w <= 0 || h <= 0) return;
+    void* data = std::calloc(static_cast<size_t>(w) * h, 4);
+    g_ovlImage = XCreateImage(g_ovlDisplay, g_ovlVisual, 32, ZPixmap, 0,
+                              static_cast<char*>(data), w, h, 32, 0);
+}
+
+void RenderOverlay() {
+    if (!g_ovlWin || g_settingsOpen || g_winW <= 0 || g_winH <= 0) return;
+    EnsureOverlayImage(g_winW, g_winH);
+    if (!g_ovlImage) return;
+
+    DrawOverlay(g_ovlCanvas);
+
+    const size_t rowBytes = static_cast<size_t>(g_winW) * 4;
+    for (int y = 0; y < g_winH; ++y) {
+        std::memcpy(g_ovlImage->data + static_cast<size_t>(y) * g_ovlImage->bytes_per_line,
+                    &g_ovlCanvas.px[static_cast<size_t>(y) * g_winW], rowBytes);
+    }
+    XPutImage(g_ovlDisplay, g_ovlWin, g_ovlGc, g_ovlImage, 0, 0, 0, 0, g_winW, g_winH);
+    XFlush(g_ovlDisplay);
+}
+
+void PositionOverlay() {
+    if (!g_ovlWin || !g_ovlDisplay || !g_x11.parent) return;
+    int rx = 0, ry = 0;
+    Window child = 0;
+    XTranslateCoordinates(g_ovlDisplay, g_x11.parent, DefaultRootWindow(g_ovlDisplay),
+                          0, 0, &rx, &ry, &child);
+    XMoveResizeWindow(g_ovlDisplay, g_ovlWin, rx, ry, static_cast<unsigned>(std::max(1, g_winW)),
+                      static_cast<unsigned>(std::max(1, g_winH)));
+#ifdef HAVE_XSHAPE
+    {
+        // deixa as bordas de 6px livres para o WM redimensionar a janela
+        XRectangle rects[1];
+        if (!g_fullscreen && g_winW > 24 && g_winH > 24) {
+            rects[0] = { 6, 6, static_cast<unsigned short>(g_winW - 12),
+                         static_cast<unsigned short>(g_winH - 12) };
+        } else {
+            rects[0] = { 0, 0, static_cast<unsigned short>(g_winW),
+                         static_cast<unsigned short>(g_winH) };
+        }
+        XShapeCombineRectangles(g_ovlDisplay, g_ovlWin, ShapeInput, 0, 0, rects, 1,
+                                ShapeSet, Unsorted);
+    }
+#endif
+    const bool hidden = g_settingsOpen ||
+                        (g_window && (SDL_GetWindowFlags(g_window) & SDL_WINDOW_MINIMIZED));
+    if (hidden) XUnmapWindow(g_ovlDisplay, g_ovlWin);
+    else XMapRaised(g_ovlDisplay, g_ovlWin);
+    XFlush(g_ovlDisplay);
+    RenderOverlay();
+}
+
+int g_ovlErrCount = 0;
+int OverlayErrorHandler(Display*, XErrorEvent*) {
+    ++g_ovlErrCount;
+    return 0;
+}
+
+bool CreateOverlayWindow() {
+    g_ovlDisplay = XOpenDisplay(nullptr);
+    if (!g_ovlDisplay || !g_x11.parent) return false;
+
+    // alguns servidores (XWayland/Xvfb) rejeitam janela depth-32 sob root 24:
+    // captura o erro e cai para o layout antigo em vez de encerrar o app
+    auto* prevHandler = XSetErrorHandler(OverlayErrorHandler);
+    g_ovlErrCount = 0;
+
+    XVisualInfo templ{};
+    templ.depth = 32;
+    templ.c_class = TrueColor;
+    templ.screen = DefaultScreen(g_ovlDisplay);
+    int nvis = 0;
+    XVisualInfo* vis = XGetVisualInfo(g_ovlDisplay,
+                                      VisualDepthMask | VisualClassMask | VisualScreenMask,
+                                      &templ, &nvis);
+    Window win = 0;
+    if (vis && nvis > 0) {
+        g_ovlVisual = vis->visual;
+        const int depth = vis->depth;
+
+        g_ovlColormap = XCreateColormap(g_ovlDisplay, DefaultRootWindow(g_ovlDisplay),
+                                        g_ovlVisual, AllocNone);
+        XSetWindowAttributes attr{};
+        attr.override_redirect = True;
+        attr.colormap = g_ovlColormap;
+        attr.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask |
+                          PointerMotionMask | LeaveWindowMask | StructureNotifyMask;
+
+        int rx = 0, ry = 0;
+        Window child = 0;
+        XTranslateCoordinates(g_ovlDisplay, g_x11.parent, DefaultRootWindow(g_ovlDisplay),
+                              0, 0, &rx, &ry, &child);
+        win = XCreateWindow(g_ovlDisplay, DefaultRootWindow(g_ovlDisplay), rx, ry,
+                            static_cast<unsigned>(std::max(1, g_winW)),
+                            static_cast<unsigned>(std::max(1, g_winH)),
+                            0, depth, InputOutput, g_ovlVisual,
+                            CWOverrideRedirect | CWColormap | CWEventMask, &attr);
+    }
+    XSync(g_ovlDisplay, False);
+    XSetErrorHandler(prevHandler);
+    if (vis) XFree(vis);
+
+    if (!win || g_ovlErrCount > 0) {
+        std::fprintf(stderr, "overlay ARGB indisponível (%d erros) - layout clássico\n",
+                     g_ovlErrCount);
+        if (g_ovlColormap) XFreeColormap(g_ovlDisplay, g_ovlColormap);
+        g_ovlColormap = 0;
+        g_ovlVisual = nullptr;
+        XCloseDisplay(g_ovlDisplay);
+        g_ovlDisplay = nullptr;
+        return false;
+    }
+    g_ovlWin = win;
+
+    // o WM não deve focar esta janela: o teclado fica na janela SDL
+    XWMHints hints{};
+    hints.flags = InputHint;
+    hints.input = False;
+    XSetWMHints(g_ovlDisplay, g_ovlWin, &hints);
+
+    g_ovlGc = XCreateGC(g_ovlDisplay, g_ovlWin, 0, nullptr);
+    g_overlayMode = true;
+    PositionOverlay();
+    return true;
+}
+
+void PollOverlayEvents() {
+    if (!g_ovlWin || !g_ovlDisplay) return;
+    while (XPending(g_ovlDisplay) > 0) {
+        XEvent ev;
+        XNextEvent(g_ovlDisplay, &ev);
+        if (ev.xany.window != g_ovlWin) continue;
+        switch (ev.type) {
+        case Expose:
+            if (ev.xexpose.count == 0) RenderOverlay();
+            break;
+        case ConfigureNotify:
+            break;  // gerado pelo nosso próprio XMoveResizeWindow
+        case MotionNotify: {
+            const int x = ev.xmotion.x;
+            const int y = ev.xmotion.y;
+            ShowControls();
+            if (g_dragSeek) {
+                SeekToX(x);
+                RenderOverlay();
+            } else if (g_dragVolume) {
+                if (g_player) g_player->SetVolume(VolumeAt(x));
+                RenderOverlay();
+            } else {
+                const Hit h = HitTestControls(x, y);
+                if (h != g_hover) {
+                    g_hover = h;
+                    RenderOverlay();
+                }
+            }
+            break;
+        }
+        case LeaveNotify:
+            g_hover = Hit::Nothing;
+            RenderOverlay();
+            break;
+        case ButtonPress: {
+            if (ev.xbutton.button == 4 || ev.xbutton.button == 5) {
+                if (g_player) {
+                    g_player->SetVolume(g_player->Volume() +
+                                        (ev.xbutton.button == 4 ? 0.05f : -0.05f));
+                    ShowControls();
+                    RenderOverlay();
+                }
+                break;
+            }
+            if (ev.xbutton.button != 1) break;
+            // mantém o foco de teclado na janela SDL
+            XSetInputFocus(g_ovlDisplay, g_x11.parent, RevertToParent, CurrentTime);
+            ShowControls();
+            const int x = ev.xbutton.x;
+            const int y = ev.xbutton.y;
+            const Hit h = HitTestControls(x, y);
+            if (h == Hit::Seek) {
+                g_dragSeek = true;
+                XGrabPointer(g_ovlDisplay, g_ovlWin, False,
+                             PointerMotionMask | ButtonReleaseMask, GrabModeAsync,
+                             GrabModeAsync, None, None, CurrentTime);
+                SeekToX(x);
+                RenderOverlay();
+            } else if (h == Hit::Volume) {
+                g_dragVolume = true;
+                XGrabPointer(g_ovlDisplay, g_ovlWin, False,
+                             PointerMotionMask | ButtonReleaseMask, GrabModeAsync,
+                             GrabModeAsync, None, None, CurrentTime);
+                if (g_player) g_player->SetVolume(VolumeAt(x));
+                RenderOverlay();
+            } else if (h != Hit::Nothing) {
+                DoAction(h);
+            } else {
+                const Uint32 now = SDL_GetTicks();
+                if (now - g_lastClickAt < 350) {
+                    g_lastClickAt = 0;
+                    g_pendingClickAt = 0;
+                    ToggleFullscreen();
+                } else {
+                    g_lastClickAt = now;
+                    g_pendingClickAt = now;
+                }
+            }
+            break;
+        }
+        case ButtonRelease:
+            if (ev.xbutton.button == 1 && (g_dragSeek || g_dragVolume)) {
+                g_dragSeek = false;
+                g_dragVolume = false;
+                XUngrabPointer(g_ovlDisplay, CurrentTime);
+                RenderOverlay();
+            }
+            break;
+        default:
+            break;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1206,6 +1727,11 @@ int main(int argc, char* argv[]) {
     LayoutUi(g_winW, g_winH);
     CreateVideoWindow(g_window);
     LayoutUi(g_winW, g_winH);
+    if (CreateOverlayWindow()) {
+        LayoutUi(g_winW, g_winH);  // refaz com o vídeo em tela cheia + overlay
+        PositionOverlay();
+    }
+    g_lastActivity = SDL_GetTicks();
     EnsureTexture();
 
     {
@@ -1241,6 +1767,13 @@ int main(int argc, char* argv[]) {
                     LayoutUi(g_winW, g_winH);
                     EnsureTexture();
                     dirtyFull = true;
+                } else if (e.window.event == SDL_WINDOWEVENT_MOVED ||
+                           e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
+                           e.window.event == SDL_WINDOWEVENT_RESTORED ||
+                           e.window.event == SDL_WINDOWEVENT_MAXIMIZED) {
+                    if (g_overlayMode) PositionOverlay();
+                } else if (e.window.event == SDL_WINDOWEVENT_MINIMIZED) {
+                    if (g_overlayMode) PositionOverlay();
                 }
                 break;
             case SDL_KEYDOWN:
@@ -1248,6 +1781,7 @@ int main(int argc, char* argv[]) {
                 dirtyFull = true;
                 break;
             case SDL_MOUSEMOTION:
+                if (g_overlayMode && !g_settingsOpen) break;  // overlay X11 cuida disso
                 if (g_dragSeek) {
                     SeekToX(e.motion.x);
                     dirtyBar = true;
@@ -1276,6 +1810,7 @@ int main(int argc, char* argv[]) {
                 }
                 break;
             case SDL_MOUSEBUTTONDOWN:
+                if (g_overlayMode && !g_settingsOpen) break;  // overlay X11 cuida disso
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     bool handled = false;
                     if (g_settingsOpen) {
@@ -1308,6 +1843,7 @@ int main(int argc, char* argv[]) {
                 dirtyFull = true;
                 break;
             case SDL_MOUSEWHEEL:
+                if (g_overlayMode && !g_settingsOpen) break;  // overlay X11 cuida disso
                 if (g_player) {
                     g_player->SetVolume(g_player->Volume() + (e.wheel.y > 0 ? 0.05f : -0.05f));
                     dirtyFull = true;
@@ -1323,9 +1859,20 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        if (g_overlayMode) PollOverlayEvents();
+
         if (g_player) g_player->Render();
 
         const Uint32 now = SDL_GetTicks();
+
+        // clique simples no vídeo: alterna play/pause após 200 ms
+        // (um segundo clique dentro de 350 ms cancela e vira tela cheia)
+        if (g_pendingClickAt && now - g_pendingClickAt >= 200) {
+            g_pendingClickAt = 0;
+            TogglePlay();
+            if (g_overlayMode) RenderOverlay();
+            else dirtyFull = true;
+        }
 
         // fim do vídeo: avança a playlist (uma vez só)
         if (g_player && g_player->AtEnd()) {
@@ -1343,7 +1890,13 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        if (g_player && g_player->IsPlaying() && now - lastProgress >= 100) {
+        if (g_overlayMode) {
+            UpdateControlsVisibility();
+            if (g_player && g_player->IsPlaying() && now - lastProgress >= 100) {
+                lastProgress = now;
+                RenderOverlay();
+            }
+        } else if (g_player && g_player->IsPlaying() && now - lastProgress >= 100) {
             lastProgress = now;
             dirtyBar = true;
         }
@@ -1363,6 +1916,13 @@ int main(int argc, char* argv[]) {
     delete g_player;
     g_player = nullptr;
 
+    if (g_ovlWin && g_ovlDisplay) {
+        if (g_ovlImage) XDestroyImage(g_ovlImage);
+        if (g_ovlGc) XFreeGC(g_ovlDisplay, g_ovlGc);
+        XDestroyWindow(g_ovlDisplay, g_ovlWin);
+        if (g_ovlColormap) XFreeColormap(g_ovlDisplay, g_ovlColormap);
+        XCloseDisplay(g_ovlDisplay);
+    }
     if (g_x11.child) XDestroyWindow(g_x11.display, g_x11.child);
     if (g_texture) SDL_DestroyTexture(g_texture);
     if (g_renderer) SDL_DestroyRenderer(g_renderer);
