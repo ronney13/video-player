@@ -686,13 +686,18 @@ void RoundRectPath(GraphicsPath& path, const RECT& r, float radius) {
 enum class IconKind { Open, Settings, Fullscreen, Minimize, Close };
 
 // Paleta fixa dos controles sobre o vídeo (branco sobre scrim escuro, independente do tema)
+// Modo Natal: cores vermelho/verde substitutivas quando g_christmasTheme=true
 const Color kOverlayText(255, 255, 255, 255);
-const Color kOverlayMuted(200, 224, 228, 236);
-const Color kOverlayIcon(235, 255, 255, 255);
-const Color kOverlayHover(48, 255, 255, 255);
-const Color kOverlayTrack(80, 255, 255, 255);
+const Color kOverlayMuted(200, 230, 200, 236);
+const Color kOverlayIcon(235, 255, 240, 255);
+const Color kOverlayHover(48, 255, 100, 255);
+const Color kOverlayTrack(80, 255, 100, 255);
 const Color kAccentA(255, 255, 48, 86);
 const Color kAccentB(255, 255, 118, 62);
+// Cores de Natal (activadas pelo flag g_christmasTheme)
+const Color kChristmasAccentA(255, 150, 0, 0);   // vermelho profundo
+const Color kChristmasAccentB(255, 200, 50, 0);   // laranja quente
+bool g_christmasTheme = false;  // alternância via configurações ou atalho Ctrl+M
 
 void OverlayPlayButton(Graphics& g, const RECT& r, bool playing, bool hover, bool big) {
     const float d = static_cast<float>(RectHeight(r));
@@ -726,7 +731,8 @@ void OverlayPlayButton(Graphics& g, const RECT& r, bool playing, bool hover, boo
     g.DrawPath(&rim, &body);
 
     // símbolo
-    SolidBrush white(kAccentA);
+    const Color& accA = g_christmasTheme ? kChristmasAccentA : kAccentA;
+    SolidBrush white(accA);
     if (playing) {
         const float bw = d * 0.13f;
         const float bh = d * 0.42f;
@@ -831,7 +837,9 @@ void DrawOverlayProgress(Graphics& g, bool hovered) {
     const float frac = dur > 0 ? static_cast<float>(std::clamp(pos / dur, 0.0, 1.0)) : 0.0f;
     const int fillW = static_cast<int>(w * frac + 0.5f);
     if (fillW > 0 && w > 0) {
-        LinearGradientBrush grad(Point(0, 0), Point(w, 0), kAccentA, kAccentB);
+        const Color& accA = g_christmasTheme ? kChristmasAccentA : kAccentA;
+        const Color& accB = g_christmasTheme ? kChristmasAccentB : kAccentB;
+        LinearGradientBrush grad(Point(0, 0), Point(w, 0), accA, accB);
         g.FillRectangle(&grad, 0, h - ph, fillW, ph);
     }
 
@@ -841,8 +849,9 @@ void DrawOverlayProgress(Graphics& g, bool hovered) {
         GraphicsPath halo;
         halo.AddEllipse(cx - 12.0f, cy - 12.0f, 24.0f, 24.0f);
         PathGradientBrush hb(&halo);
-        hb.SetCenterColor(Color(120, 255, 48, 86));
-        const Color sur[] = { Color(0, 255, 48, 86) };
+        const Color haloCenter = g_christmasTheme ? Color(120, 150, 0, 0) : Color(120, 255, 48, 86);
+        hb.SetCenterColor(haloCenter);
+        const Color sur[] = { Color(0, haloCenter.GetR(), haloCenter.GetG(), haloCenter.GetB()) };
         int cnt = 1;
         hb.SetSurroundColors(sur, &cnt);
         hb.SetCenterPoint(PointF(cx, cy));
@@ -850,7 +859,8 @@ void DrawOverlayProgress(Graphics& g, bool hovered) {
 
         GraphicsPath knob;
         knob.AddEllipse(cx - 6.0f, cy - 6.0f, 12.0f, 12.0f);
-        SolidBrush kb(kAccentA);
+        const Color& accAknob = g_christmasTheme ? kChristmasAccentA : kAccentA;
+        SolidBrush kb(accAknob);
         g.FillPath(&kb, &knob);
         Pen rim(kOverlayText, 1.0f);
         g.DrawPath(&rim, &knob);
@@ -890,14 +900,17 @@ void DrawOverlayVolume(Graphics& g) {
     g.FillRectangle(&track, r.left, static_cast<int>(cy) - 2, RectWidth(r), 4);
     const int fillW = static_cast<int>(RectWidth(r) * vol + 0.5f);
     if (fillW > 0) {
-        LinearGradientBrush grad(Point(r.left, 0), Point(r.right, 0), kAccentA, kAccentB);
+        const Color& accA = g_christmasTheme ? kChristmasAccentA : kAccentA;
+        const Color& accB = g_christmasTheme ? kChristmasAccentB : kAccentB;
+        LinearGradientBrush grad(Point(r.left, 0), Point(r.right, 0), accA, accB);
         g.FillRectangle(&grad, r.left, static_cast<int>(cy) - 2, fillW, 4);
     }
     if (g_hover == Hit::Volume || g_dragVolume) {
         const float kx = static_cast<float>(r.left) + RectWidth(r) * vol;
         GraphicsPath knob;
         knob.AddEllipse(kx - 6.0f, cy - 6.0f, 12.0f, 12.0f);
-        SolidBrush kb(kAccentA);
+        const Color& accAknob = g_christmasTheme ? kChristmasAccentA : kAccentA;
+        SolidBrush kb(accAknob);
         g.FillPath(&kb, &knob);
         Pen rim(kOverlayText, 1.0f);
         g.DrawPath(&rim, &knob);
@@ -1073,6 +1086,7 @@ std::wstring SettingsRowLabel(int row) {
     case 2: return L"Avisar antes de instalar";
     case 3: return L"Associar arquivos de vídeo";
     case 4: return L"Sempre no topo";
+    case 5: return L"Tema de Natal";
     default: return L"Fechar";
     }
 }
@@ -1084,6 +1098,7 @@ std::wstring SettingsRowValue(int row) {
     case 2: return g_settings.updatePrompt ? L"Sim" : L"Não";
     case 3: return L"Abrir configurações do Windows  ›";
     case 4: return g_alwaysOnTop ? L"Sim" : L"Não";
+    case 5: return g_christmasTheme ? L"Ligado" : L"Desligado";
     default: return L"Esc";
     }
 }
@@ -1353,6 +1368,7 @@ void HandleKey(UINT vk) {
     case ']': CycleRate(1); break;
     case 'V': ToggleSubtitle(); break;
     case 'C': TakeSnapshot(); break;
+    case 'G': g_christmasTheme = !g_christmasTheme; break;  // tema de natal
     case 'T':
         ToggleAlwaysOnTop();
         g_settings.alwaysOnTop = g_alwaysOnTop;
@@ -1921,6 +1937,10 @@ void SettingsClick(int row) {
     case 4:
         ToggleAlwaysOnTop();
         g_settings.alwaysOnTop = g_alwaysOnTop;
+        settings::Save(g_settings);
+        break;
+    case 5:
+        g_christmasTheme = !g_christmasTheme;
         settings::Save(g_settings);
         break;
     default:
