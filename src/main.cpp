@@ -45,11 +45,15 @@ namespace {
 // ---------------------------------------------------------------------------
 // Constantes / estado
 // ---------------------------------------------------------------------------
-constexpr int kMargin = 12;
-constexpr int kBarHeight = 92;
+constexpr int kTopScrimH = 68;
+constexpr int kBottomScrimH = 104;
+constexpr int kProgressH = 4;
+constexpr int kProgressHoverH = 6;
+constexpr DWORD kHoverTimeoutMs = 2400;
 constexpr float kBarRadius = 18.0f;
 constexpr UINT kMsgToggleFullscreen = WM_APP + 1;
 constexpr UINT_PTR kTimerRender = 1;
+constexpr UINT_PTR kTimerClick = 2;
 constexpr int IDI_APPICON = 101;
 
 enum class Backend { Auto, MF, VLC, FFmpeg };
@@ -79,11 +83,17 @@ RECT g_savedRect{};
 LONG_PTR g_savedStyle = 0;
 unsigned g_timerTicks = 0;
 
-enum class Hit { None, Play, Open, Settings, Fullscreen, Minimize, Close, Seek, Volume };
+enum class Hit {
+    None, Play, Next, Open, Settings, Fullscreen, Minimize, Close,
+    Seek, Volume, CenterPlay
+};
 
 struct UiLayout {
-    RECT bar{};
+    RECT top{};
+    RECT bottom{};
+    RECT title{};
     RECT play{};
+    RECT next{};
     RECT open{};
     RECT settings{};
     RECT fullscreen{};
@@ -91,6 +101,7 @@ struct UiLayout {
     RECT close{};
     RECT seek{};
     RECT volume{};
+    RECT centerPlay{};
     RECT video{};
     RECT settingsCard{};
     RECT settingsRows[kSettingsRowCount]{};
@@ -102,6 +113,8 @@ Hit g_hover = Hit::None;
 bool g_dragSeek = false;
 bool g_dragVolume = false;
 bool g_trackingMouse = false;
+bool g_controlsShown = true;
+ULONGLONG g_lastActivity = 0;
 
 ULONG_PTR g_gdiToken = 0;
 
@@ -111,6 +124,18 @@ HBITMAP g_backBmp = nullptr;
 HGDIOBJ g_backOld = nullptr;
 int g_backW = 0;
 int g_backH = 0;
+
+// janela de overlay (vidro transparente desenhado sobre o vídeo)
+HWND g_overlayHwnd = nullptr;
+HDC g_overlayDC = nullptr;
+HBITMAP g_overlayBmp = nullptr;
+HGDIOBJ g_overlayOld = nullptr;
+Bitmap* g_overlayBitmap = nullptr;
+void* g_overlayBits = nullptr;
+int g_overlayW = 0;
+int g_overlayH = 0;
+int g_surfW = 0;  // tamanho real da superfície GDI+/DIB (≠ tamanho da janela)
+int g_surfH = 0;
 
 // ---------------------------------------------------------------------------
 // Tema (acompanha o modo claro/escuro do Windows)
@@ -213,6 +238,9 @@ void ToggleSettings();
 void SettingsClick(int row);
 void SwitchBackend();
 void DrawAurora(Graphics& g, const RECT& area, bool card);
+void RenderOverlay();
+void PositionOverlay();
+void ShowControls();
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -256,45 +284,43 @@ void UpdateCaption() {
 // ---------------------------------------------------------------------------
 void LayoutUi(int w, int h) {
     UiLayout L;
-    L.visible = !g_fullscreen;
+    L.visible = !g_settingsOpen;
+    L.video = { 0, 0, w, h };
+    L.top = { 0, 0, w, kTopScrimH };
+    L.bottom = { 0, h - kBottomScrimH, w, h };
 
-    if (g_fullscreen) {
-        L.video = { 0, 0, w, h };
-    } else {
-        L.bar = { kMargin, h - kMargin - kBarHeight, w - kMargin, h - kMargin };
-        L.video = { kMargin, kMargin, w - kMargin, L.bar.top - 8 };
+    // título no topo, botões de janela no canto superior direito
+    L.title = { 18, 14, w - 110, 34 };
+    L.close = { w - 48, 10, w - 12, 46 };
+    L.minimize = { w - 90, 10, w - 54, 46 };
 
-        const RECT& b = L.bar;
-        const int pad = 18;
-        const int cy = b.bottom - 34;
+    // controles flutuantes na base (estilo YouTube moderno)
+    const int cy = h - 36;
+    L.play = { 16, cy - 20, 56, cy + 20 };
+    L.next = { 68, cy - 14, 96, cy + 14 };
+    L.volume = { 130, cy - 3, 202, cy + 3 };
 
-        L.play = { b.left + pad, cy - 22, b.left + pad + 44, cy + 22 };
+    int x = w - 16;
+    auto rightBtn = [&](RECT& r) {
+        r = { x - 32, cy - 16, x, cy + 16 };
+        x -= 40;
+    };
+    rightBtn(L.fullscreen);
+    rightBtn(L.settings);
+    rightBtn(L.open);
 
-        int x = b.right - pad;
-        auto nextBtn = [&](RECT& r) {
-            r = { x - 26, cy - 13, x, cy + 13 };
-            x -= 26 + 14;
-        };
-        nextBtn(L.close);
-        nextBtn(L.minimize);
-        nextBtn(L.fullscreen);
-        nextBtn(L.open);
-        nextBtn(L.settings);
-
-        L.volume = { x - 84, cy - 3, x, cy + 3 };
-        x -= 84 + 12;
-
-        L.seek = { L.play.right + 18, cy - 3, x - 14, cy + 3 };
-    }
+    const int ph = (g_hover == Hit::Seek || g_dragSeek) ? kProgressHoverH : kProgressH;
+    L.seek = { 0, h - ph, w, h };
+    L.centerPlay = { w / 2 - 38, h / 2 - 38, w / 2 + 38, h / 2 + 38 };
 
     // cartão de ajustes (centralizado na área de vídeo)
     constexpr int kCardW = 480;
     constexpr int kRowH = 46;
     constexpr int kHeaderH = 56;
     const int cardH = kHeaderH + kSettingsRowCount * kRowH + 14;
-    const int cx = (L.video.left + L.video.right) / 2;
-    const int cy = (L.video.top + L.video.bottom) / 2;
-    L.settingsCard = { cx - kCardW / 2, cy - cardH / 2, cx + kCardW / 2, cy + cardH / 2 };
+    const int cx = w / 2;
+    const int ccy = h / 2;
+    L.settingsCard = { cx - kCardW / 2, ccy - cardH / 2, cx + kCardW / 2, ccy + cardH / 2 };
     int rowY = L.settingsCard.top + kHeaderH;
     for (int i = 0; i < kSettingsRowCount; ++i) {
         L.settingsRows[i] = { L.settingsCard.left + 14, rowY,
@@ -304,10 +330,29 @@ void LayoutUi(int w, int h) {
 
     g_layout = L;
 
-    if (g_videoHwnd && RectWidth(L.video) > 0 && RectHeight(L.video) > 0) {
-        MoveWindow(g_videoHwnd, L.video.left, L.video.top,
-                   RectWidth(L.video), RectHeight(L.video), TRUE);
+    if (g_videoHwnd && w > 0 && h > 0) {
+        MoveWindow(g_videoHwnd, 0, 0, w, h, TRUE);
     }
+    PositionOverlay();
+}
+
+void PositionOverlay() {
+    if (!g_overlayHwnd || !g_hwnd) return;
+    RECT rc;
+    if (!GetClientRect(g_hwnd, &rc)) return;
+    const int w = RectWidth(rc), h = RectHeight(rc);
+    if (w <= 0 || h <= 0) return;
+    POINT pt{ 0, 0 };
+    ClientToScreen(g_hwnd, &pt);
+    const HWND z = (GetWindowLongPtrW(g_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+                       ? HWND_TOPMOST : HWND_TOP;
+    SetWindowPos(g_overlayHwnd, z, pt.x, pt.y, w, h,
+                 SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    ShowWindow(g_overlayHwnd,
+               (g_settingsOpen || IsIconic(g_hwnd)) ? SW_HIDE : SW_SHOW);
+    g_overlayW = w;
+    g_overlayH = h;
+    RenderOverlay();
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +432,7 @@ void ToggleAlwaysOnTop() {
     g_alwaysOnTop = !g_alwaysOnTop;
     SetWindowPos(g_hwnd, g_alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST,
                  0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    PositionOverlay();
 }
 
 void CycleRate(int direction) {
@@ -546,24 +592,54 @@ void ToggleFullscreen() {
 // ---------------------------------------------------------------------------
 Hit HitTestControls(int x, int y) {
     if (!g_layout.visible) return Hit::None;
+
+    if (PtIn(g_layout.close, x, y)) return Hit::Close;
+    if (PtIn(g_layout.minimize, x, y)) return Hit::Minimize;
+
+    // a linha de progresso é sempre clicável (mesmo com os controles ocultos)
+    RECT s = { 0, g_layout.video.bottom - 12, g_layout.video.right, g_layout.video.bottom };
+    if (PtIn(s, x, y)) return Hit::Seek;
+
+    if (!g_controlsShown) return Hit::None;
+
     if (PtIn(g_layout.play, x, y)) return Hit::Play;
+    if (PtIn(g_layout.next, x, y)) return Hit::Next;
     if (PtIn(g_layout.open, x, y)) return Hit::Open;
     if (PtIn(g_layout.settings, x, y)) return Hit::Settings;
     if (PtIn(g_layout.fullscreen, x, y)) return Hit::Fullscreen;
-    if (PtIn(g_layout.minimize, x, y)) return Hit::Minimize;
-    if (PtIn(g_layout.close, x, y)) return Hit::Close;
-
-    RECT s = g_layout.seek;
-    s.top -= 8;
-    s.bottom += 8;
-    if (PtIn(s, x, y)) return Hit::Seek;
 
     RECT v = g_layout.volume;
-    v.top -= 8;
-    v.bottom += 8;
+    v.top -= 10;
+    v.bottom += 10;
     if (PtIn(v, x, y)) return Hit::Volume;
 
+    if (!g_player || !g_player->IsPlaying()) {
+        if (PtIn(g_layout.centerPlay, x, y)) return Hit::CenterPlay;
+    }
     return Hit::None;
+}
+
+bool ShouldShowControls() {
+    if (g_settingsOpen) return false;
+    if (!g_player || !g_player->IsPlaying()) return true;
+    if (g_dragSeek || g_dragVolume || g_hover != Hit::None) return true;
+    return GetTickCount64() - g_lastActivity < kHoverTimeoutMs;
+}
+
+void UpdateControlsVisibility() {
+    const bool shown = ShouldShowControls();
+    if (shown != g_controlsShown) {
+        g_controlsShown = shown;
+        if (!shown) g_hover = Hit::None;
+        RenderOverlay();
+    }
+}
+
+// marca atividade do mouse e mostra os controles (não usar no timer:
+// lá só UpdateControlsVisibility, senão o timeout nunca vence)
+void ShowControls() {
+    g_lastActivity = GetTickCount64();
+    UpdateControlsVisibility();
 }
 
 void SeekToX(int x) {
@@ -583,7 +659,9 @@ float VolumeAt(int x) {
 
 void DoAction(Hit h) {
     switch (h) {
-    case Hit::Play: TogglePlay(); break;
+    case Hit::Play:
+    case Hit::CenterPlay: TogglePlay(); break;
+    case Hit::Next: PlayNext(); break;
     case Hit::Open: OpenFileDialog(); break;
     case Hit::Settings: ToggleSettings(); break;
     case Hit::Fullscreen: ToggleFullscreen(); break;
@@ -607,115 +685,48 @@ void RoundRectPath(GraphicsPath& path, const RECT& r, float radius) {
 
 enum class IconKind { Open, Settings, Fullscreen, Minimize, Close };
 
-void DrawGlassPill(Graphics& g, const RECT& r, float radius, float frac) {
-    GraphicsPath pill;
-    RoundRectPath(pill, r, radius);
+// Paleta fixa dos controles sobre o vídeo (branco sobre scrim escuro, independente do tema)
+const Color kOverlayText(255, 255, 255, 255);
+const Color kOverlayMuted(200, 224, 228, 236);
+const Color kOverlayIcon(235, 255, 255, 255);
+const Color kOverlayHover(48, 255, 255, 255);
+const Color kOverlayTrack(80, 255, 255, 255);
+const Color kAccentA(255, 255, 48, 86);
+const Color kAccentB(255, 255, 118, 62);
 
-    // parte preenchida (gradiente de acento, recortado pela pílula)
-    if (frac > 0.001f) {
-        Region clip(&pill);
-        g.SetClip(&clip);
-        LinearGradientBrush grad(Point(r.left, r.top), Point(r.right, r.top),
-                                 Color(255, 139, 92, 246), Color(255, 34, 211, 238));
-        g.FillRectangle(&grad, r.left, r.top,
-                        static_cast<int>(static_cast<float>(RectWidth(r)) * frac + 0.5f),
-                        RectHeight(r));
-        g.ResetClip();
-    }
-
-    // vidro por cima
-    LinearGradientBrush glass(Point(r.left, r.top), Point(r.left, r.bottom),
-                              g_theme.glassTop, g_theme.glassBottom);
-    g.FillPath(&glass, &pill);
-
-    // aro
-    Pen border(g_theme.panelBorder, 1.0f);
-    g.DrawPath(&border, &pill);
-
-    // reflexo no topo
-    RECT shine = r;
-    shine.bottom = r.top + (RectHeight(r) / 2);
-    GraphicsPath sp;
-    RoundRectPath(sp, shine, radius);
-    SolidBrush sb(g_theme.panelShine);
-    g.FillPath(&sb, &sp);
-}
-
-void DrawGlassKnob(Graphics& g, float cx, float cy, float d) {
-    const RectF r(cx - d / 2, cy - d / 2, d, d);
-    GraphicsPath c;
-    c.AddEllipse(r);
-
-    LinearGradientBrush b(PointF(cx, r.Y), PointF(cx, r.Y + d),
-                          Color(255, 255, 255, 255), Color(200, 210, 216, 232));
-    g.FillPath(&b, &c);
-
-    Pen rim(g_theme.knobRim, 1.0f);
-    g.DrawPath(&rim, &c);
-}
-
-void DrawPlayButton(Graphics& g, const RECT& r, bool playing, bool hover) {
+void OverlayPlayButton(Graphics& g, const RECT& r, bool playing, bool hover, bool big) {
     const float d = static_cast<float>(RectHeight(r));
     const RectF circle(static_cast<float>(r.left), static_cast<float>(r.top), d, d);
     const float cx = circle.X + d / 2;
     const float cy = circle.Y + d / 2;
 
-    // brilho de acento atrás (halo líquido)
+    // halo de acento
     {
         GraphicsPath halo;
-        halo.AddEllipse(circle.X - 7, circle.Y - 7, d + 14, d + 14);
+        halo.AddEllipse(circle.X - d * 0.18f, circle.Y - d * 0.18f,
+                        d * 1.36f, d * 1.36f);
         PathGradientBrush hb(&halo);
-        hb.SetCenterColor(Color(hover ? 110 : 55, 139, 92, 246));
-        const Color surround[] = { Color(0, 34, 211, 238) };
+        hb.SetCenterColor(Color(big ? 95 : (hover ? 120 : 70), 255, 48, 86));
+        const Color surround[] = { Color(0, 255, 48, 86) };
         int count = 1;
         hb.SetSurroundColors(surround, &count);
         hb.SetCenterPoint(PointF(cx, cy));
         g.FillPath(&hb, &halo);
     }
 
-    // corpo de vidro
+    // corpo de vidro translúcido
     GraphicsPath body;
     body.AddEllipse(circle);
-    const Color gt = g_theme.glassTop;
-    const Color gb = g_theme.glassBottom;
     LinearGradientBrush glass(
-        PointF(circle.X, circle.Y), PointF(circle.X + d * 0.35f, circle.Y + d),
-        Color(static_cast<BYTE>(std::min(255, gt.GetA() + (hover ? 26 : 0))), gt.GetR(), gt.GetG(), gt.GetB()),
-        Color(static_cast<BYTE>(std::min(255, gb.GetA() + (hover ? 12 : 0))), gb.GetR(), gb.GetG(), gb.GetB()));
+        PointF(circle.X, circle.Y), PointF(circle.X + d * 0.3f, circle.Y + d),
+        Color(hover ? 205 : 170, 255, 255, 255),
+        Color(hover ? 130 : 95, 210, 220, 235));
     g.FillPath(&glass, &body);
+    Pen rim(Color(140, 255, 255, 255), 1.0f);
+    g.DrawPath(&rim, &body);
 
-    // tinta de acento por dentro
-    {
-        GraphicsPath tintPath;
-        tintPath.AddEllipse(circle.X + 1, circle.Y + 1, d - 2, d - 2);
-        PathGradientBrush tint(&tintPath);
-        tint.SetCenterColor(Color(80, 139, 92, 246));
-        const Color surround[] = { Color(0, 34, 211, 238) };
-        int count = 1;
-        tint.SetSurroundColors(surround, &count);
-        tint.SetCenterPoint(PointF(cx - d * 0.1f, cy));
-        g.FillPath(&tint, &tintPath);
-    }
-
-    // aro: topo iluminado, base escura
-    Pen rimTop(g_theme.rimTop, 1.2f);
-    g.DrawArc(&rimTop, circle.X + 0.6f, circle.Y + 0.6f, d - 1.2f, d - 1.2f, 200.0f, 140.0f);
-    Pen rimBottom(g_theme.rimBottom, 1.2f);
-    g.DrawArc(&rimBottom, circle.X + 0.6f, circle.Y + 0.6f, d - 1.2f, d - 1.2f, 20.0f, 140.0f);
-
-    // reflexo especular no topo
-    {
-        GraphicsPath hl;
-        hl.AddEllipse(circle.X + d * 0.20f, circle.Y + d * 0.10f, d * 0.60f, d * 0.34f);
-        PathGradientBrush hb(&hl);
-        hb.SetCenterColor(g_theme.specular);
-        const Color surround[] = { Color(0, 255, 255, 255) };
-        int count = 1;
-        hb.SetSurroundColors(surround, &count);
-        g.FillPath(&hb, &hl);
-    }
-
-    SolidBrush white(g_theme.playIcon);
+    // símbolo
+    SolidBrush white(kAccentA);
     if (playing) {
         const float bw = d * 0.13f;
         const float bh = d * 0.42f;
@@ -724,7 +735,7 @@ void DrawPlayButton(Graphics& g, const RECT& r, bool playing, bool hover) {
         bars.AddRectangle(RectF(cx + bw * 0.7f, cy - bh / 2, bw, bh));
         g.FillPath(&white, &bars);
     } else {
-        const float t = d * 0.21f;
+        const float t = d * 0.22f;
         const PointF pts[3] = {
             PointF(cx - t * 0.45f, cy - t),
             PointF(cx - t * 0.45f, cy + t),
@@ -734,15 +745,15 @@ void DrawPlayButton(Graphics& g, const RECT& r, bool playing, bool hover) {
     }
 }
 
-void DrawIconButton(Graphics& g, const RECT& r, IconKind kind, bool hover) {
+void DrawOverlayIcon(Graphics& g, const RECT& r, IconKind kind, bool hover) {
     if (hover) {
         GraphicsPath bg;
-        RoundRectPath(bg, r, 8.0f);
-        SolidBrush hb(g_theme.hoverBg);
+        RoundRectPath(bg, r, 9.0f);
+        SolidBrush hb(kOverlayHover);
         g.FillPath(&hb, &bg);
     }
 
-    Pen pen(hover ? g_theme.iconHover : g_theme.icon, 1.6f);
+    Pen pen(hover ? kOverlayText : kOverlayIcon, 1.8f);
     pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
 
     const float cx = (r.left + r.right) / 2.0f;
@@ -777,7 +788,7 @@ void DrawIconButton(Graphics& g, const RECT& r, IconKind kind, bool hover) {
         g.DrawLine(&pen, cx - s, cy - 4.0f, cx + s, cy - 4.0f);
         g.DrawLine(&pen, cx - s, cy, cx + s, cy);
         g.DrawLine(&pen, cx - s, cy + 4.0f, cx + s, cy + 4.0f);
-        SolidBrush knob(hover ? g_theme.iconHover : g_theme.icon);
+        SolidBrush knob(hover ? kOverlayText : kOverlayIcon);
         g.FillEllipse(&knob, cx - 1.0f - 3.0f, cy - 4.0f - 3.0f, 6.0f, 6.0f);
         g.FillEllipse(&knob, cx + 4.0f - 3.0f, cy - 3.0f, 6.0f, 6.0f);
         g.FillEllipse(&knob, cx - 5.0f - 3.0f, cy + 4.0f - 3.0f, 6.0f, 6.0f);
@@ -786,11 +797,31 @@ void DrawIconButton(Graphics& g, const RECT& r, IconKind kind, bool hover) {
     }
 }
 
-void DrawSeek(Graphics& g) {
-    const RECT r = g_layout.seek;
-    const float y = (r.top + r.bottom) / 2.0f;
-    const float x1 = static_cast<float>(r.left);
-    const float x2 = static_cast<float>(r.right);
+void DrawNextIcon(Graphics& g, const RECT& r, bool hover) {
+    if (hover) {
+        GraphicsPath bg;
+        RoundRectPath(bg, r, 8.0f);
+        SolidBrush hb(kOverlayHover);
+        g.FillPath(&hb, &bg);
+    }
+    const float cx = (r.left + r.right) / 2.0f;
+    const float cy = (r.top + r.bottom) / 2.0f;
+    SolidBrush fg(hover ? kOverlayText : kOverlayIcon);
+    const PointF tri[3] = {
+        PointF(cx - 4, cy - 5), PointF(cx - 4, cy + 5), PointF(cx + 4, cy)
+    };
+    g.FillPolygon(&fg, tri, 3);
+    Pen bar(hover ? kOverlayText : kOverlayIcon, 2.0f);
+    g.DrawLine(&bar, cx + 6, cy - 5, cx + 6, cy + 5);
+}
+
+void DrawOverlayProgress(Graphics& g, bool hovered) {
+    const int w = g_layout.video.right;
+    const int h = g_layout.video.bottom;
+    const int ph = hovered ? kProgressHoverH : kProgressH;
+
+    SolidBrush track(kOverlayTrack);
+    g.FillRectangle(&track, 0, h - ph, w, ph);
 
     double pos = 0, dur = 0;
     if (g_player) {
@@ -798,66 +829,91 @@ void DrawSeek(Graphics& g) {
         dur = g_player->Duration();
     }
     const float frac = dur > 0 ? static_cast<float>(std::clamp(pos / dur, 0.0, 1.0)) : 0.0f;
+    const int fillW = static_cast<int>(w * frac + 0.5f);
+    if (fillW > 0 && w > 0) {
+        LinearGradientBrush grad(Point(0, 0), Point(w, 0), kAccentA, kAccentB);
+        g.FillRectangle(&grad, 0, h - ph, fillW, ph);
+    }
 
-    const RECT trackRect = { r.left, static_cast<LONG>(y) - 4, r.right, static_cast<LONG>(y) + 4 };
-    DrawGlassPill(g, trackRect, 4.0f, frac);
+    if (hovered) {
+        const float cx = static_cast<float>(fillW);
+        const float cy = static_cast<float>(h) - ph / 2.0f;
+        GraphicsPath halo;
+        halo.AddEllipse(cx - 12.0f, cy - 12.0f, 24.0f, 24.0f);
+        PathGradientBrush hb(&halo);
+        hb.SetCenterColor(Color(120, 255, 48, 86));
+        const Color sur[] = { Color(0, 255, 48, 86) };
+        int cnt = 1;
+        hb.SetSurroundColors(sur, &cnt);
+        hb.SetCenterPoint(PointF(cx, cy));
+        g.FillPath(&hb, &halo);
 
-    if (g_hover == Hit::Seek || g_dragSeek) {
-        DrawGlassKnob(g, x1 + (x2 - x1) * frac, y, 12.0f);
+        GraphicsPath knob;
+        knob.AddEllipse(cx - 6.0f, cy - 6.0f, 12.0f, 12.0f);
+        SolidBrush kb(kAccentA);
+        g.FillPath(&kb, &knob);
+        Pen rim(kOverlayText, 1.0f);
+        g.DrawPath(&rim, &knob);
     }
 }
 
-void DrawVolume(Graphics& g) {
+void DrawOverlayVolume(Graphics& g) {
     const RECT r = g_layout.volume;
-    const int cy = (r.top + r.bottom) / 2;
+    const float cy = (r.top + r.bottom) / 2.0f;
     const float iconCx = static_cast<float>(r.left) - 18.0f;
 
-    SolidBrush fg(g_theme.icon);
-    const float cyf = static_cast<float>(cy);
+    SolidBrush fg(kOverlayIcon);
     const PointF speaker[6] = {
-        PointF(iconCx - 6, cyf - 3), PointF(iconCx - 2, cyf - 3),
-        PointF(iconCx + 3, cyf - 7), PointF(iconCx + 3, cyf + 7),
-        PointF(iconCx - 2, cyf + 3), PointF(iconCx - 6, cyf + 3),
+        PointF(iconCx - 6, cy - 3), PointF(iconCx - 2, cy - 3),
+        PointF(iconCx + 3, cy - 7), PointF(iconCx + 3, cy + 7),
+        PointF(iconCx - 2, cy + 3), PointF(iconCx - 6, cy + 3),
     };
     g.FillPolygon(&fg, speaker, 6);
 
     const float vol = g_player ? g_player->Volume() : 1.0f;
     const bool muted = g_player && g_player->Mute();
     if (muted) {
-        Pen x(g_theme.text, 1.6f);
-        g.DrawLine(&x, iconCx + 6, cyf - 4, iconCx + 12, cyf + 4);
-        g.DrawLine(&x, iconCx + 12, cyf - 4, iconCx + 6, cyf + 4);
+        Pen x(kOverlayText, 1.6f);
+        g.DrawLine(&x, iconCx + 6, cy - 4, iconCx + 12, cy + 4);
+        g.DrawLine(&x, iconCx + 12, cy - 4, iconCx + 6, cy + 4);
     } else {
-        Pen wave(g_theme.icon, 1.4f);
+        Pen wave(kOverlayIcon, 1.4f);
         if (vol > 0.02f) {
-            g.DrawArc(&wave, iconCx + 1.0f, static_cast<float>(cy) - 5.0f, 10.0f, 10.0f, -50.0f, 100.0f);
+            g.DrawArc(&wave, iconCx + 1.0f, cy - 5.0f, 10.0f, 10.0f, -50.0f, 100.0f);
         }
         if (vol > 0.5f) {
-            g.DrawArc(&wave, iconCx, static_cast<float>(cy) - 8.0f, 16.0f, 16.0f, -50.0f, 100.0f);
+            g.DrawArc(&wave, iconCx, cy - 8.0f, 16.0f, 16.0f, -50.0f, 100.0f);
         }
     }
 
-    const float y = (r.top + r.bottom) / 2.0f;
-    const RECT trackRect = { r.left, cy - 4, r.right, cy + 4 };
-    DrawGlassPill(g, trackRect, 4.0f, vol);
-
+    SolidBrush track(kOverlayTrack);
+    g.FillRectangle(&track, r.left, static_cast<int>(cy) - 2, RectWidth(r), 4);
+    const int fillW = static_cast<int>(RectWidth(r) * vol + 0.5f);
+    if (fillW > 0) {
+        LinearGradientBrush grad(Point(r.left, 0), Point(r.right, 0), kAccentA, kAccentB);
+        g.FillRectangle(&grad, r.left, static_cast<int>(cy) - 2, fillW, 4);
+    }
     if (g_hover == Hit::Volume || g_dragVolume) {
-        DrawGlassKnob(g, static_cast<float>(r.left) + RectWidth(r) * vol, y, 12.0f);
+        const float kx = static_cast<float>(r.left) + RectWidth(r) * vol;
+        GraphicsPath knob;
+        knob.AddEllipse(kx - 6.0f, cy - 6.0f, 12.0f, 12.0f);
+        SolidBrush kb(kAccentA);
+        g.FillPath(&kb, &knob);
+        Pen rim(kOverlayText, 1.0f);
+        g.DrawPath(&rim, &knob);
     }
 }
 
-void DrawTitleRow(Graphics& g) {
-    const RECT b = g_layout.bar;
+void DrawOverlayTitle(Graphics& g) {
     static FontFamily family(L"Segoe UI");
-    static Font titleFont(&family, 10.0f, FontStyleBold, UnitPoint);
-    static Font smallFont(&family, 9.0f, FontStyleRegular, UnitPoint);
-    SolidBrush text(g_theme.text);
-    SolidBrush muted(g_theme.muted);
+    static Font titleFont(&family, 11.0f, FontStyleBold, UnitPoint);
+    static Font smallFont(&family, 10.0f, FontStyleRegular, UnitPoint);
+    SolidBrush text(kOverlayText);
+    SolidBrush muted(kOverlayMuted);
 
-    std::wstring title = g_fileName.empty() ? L"Nenhum vídeo aberto" : g_fileName;
-    if (g_loading) {
-        title = L"Abrindo " + g_loadingName + L"…";
-    } else if (g_player) {
+    std::wstring title = g_fileName.empty() ? L"Video Player" : g_fileName;
+    if (g_loading) title = L"Abrindo " + g_loadingName + L"…";
+    else if (g_player) {
         title += L"  ·  ";
         title += FromUtf8(g_player->Name());
     }
@@ -876,8 +932,9 @@ void DrawTitleRow(Graphics& g) {
     StringFormat fmt;
     fmt.SetTrimming(StringTrimmingEllipsisCharacter);
     fmt.SetFormatFlags(StringFormatFlagsNoWrap);
-    RectF tr(static_cast<float>(b.left) + 20, static_cast<float>(b.top) + 12,
-             static_cast<float>(RectWidth(b)) - 140, 20.0f);
+    RectF tr(static_cast<float>(g_layout.title.left),
+             static_cast<float>(g_layout.title.top),
+             static_cast<float>(RectWidth(g_layout.title)), 24.0f);
     g.DrawString(title.c_str(), -1, &titleFont, tr, &fmt, &text);
 
     if (g_player) {
@@ -885,57 +942,121 @@ void DrawTitleRow(Graphics& g) {
         swprintf_s(time, L"%s / %s",
                    FormatTime(g_player->Position()).c_str(),
                    FormatTime(g_player->Duration()).c_str());
-        StringFormat right;
-        right.SetAlignment(StringAlignmentFar);
-        RectF timeRect(static_cast<float>(b.left), static_cast<float>(b.top) + 12,
-                       static_cast<float>(RectWidth(b)) - 20, 20.0f);
-        g.DrawString(time, -1, &smallFont, timeRect, &right, &muted);
+        RectF timeRect(static_cast<float>(g_layout.volume.right) + 16.0f,
+                       static_cast<float>(g_layout.title.top) + 40.0f, 220.0f, 22.0f);
+        g.DrawString(time, -1, &smallFont, timeRect, nullptr, &muted);
     }
 }
 
-void DrawBar(Graphics& g) {
-    const RECT b = g_layout.bar;
-    GraphicsPath panel;
-    RoundRectPath(panel, b, kBarRadius);
+void DestroyOverlaySurface() {
+    delete g_overlayBitmap;
+    g_overlayBitmap = nullptr;
+    g_overlayBits = nullptr;
+    if (g_overlayDC) {
+        if (g_overlayOld) SelectObject(g_overlayDC, g_overlayOld);
+        DeleteDC(g_overlayDC);
+        g_overlayDC = nullptr;
+        g_overlayOld = nullptr;
+    }
+    if (g_overlayBmp) {
+        DeleteObject(g_overlayBmp);
+        g_overlayBmp = nullptr;
+    }
+    g_surfW = 0;
+    g_surfH = 0;
+}
 
-    // sombra suave
-    for (int i = 5; i >= 1; --i) {
-        RECT s = b;
-        InflateRect(&s, i, i);
-        GraphicsPath sh;
-        RoundRectPath(sh, s, kBarRadius + static_cast<float>(i));
-        Pen sp(Color(static_cast<BYTE>(g_theme.shadowAlpha * (6 - i)), 0, 0, 0), 2.0f);
-        g.DrawPath(&sp, &sh);
+void EnsureOverlaySurface(int w, int h) {
+    if (g_overlayBitmap && g_surfW == w && g_surfH == h) return;
+    DestroyOverlaySurface();
+    g_surfW = w;
+    g_surfH = h;
+    if (w <= 0 || h <= 0) return;
+
+    g_overlayBitmap = new Bitmap(w, h, PixelFormat32bppARGB);
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;  // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    g_overlayBmp = CreateDIBSection(nullptr, &bmi, DIB_RGB_COLORS, &g_overlayBits, nullptr, 0);
+    g_overlayDC = CreateCompatibleDC(nullptr);
+    if (g_overlayDC && g_overlayBmp) g_overlayOld = SelectObject(g_overlayDC, g_overlayBmp);
+}
+
+void RenderOverlay() {
+    if (!g_overlayHwnd || g_settingsOpen || g_overlayW <= 0 || g_overlayH <= 0) return;
+    EnsureOverlaySurface(g_overlayW, g_overlayH);
+    if (!g_overlayBitmap || !g_overlayDC || !g_overlayBits) return;
+
+    const bool shown = ShouldShowControls();
+    {
+        Graphics g(g_overlayBitmap);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+        // alpha=1 mantém a janela totalmente hit-testável: com ULW_ALPHA,
+        // pixels com alpha=0 deixam WM_MOUSEMOVE passar para o vídeo
+        g.Clear(Color(1, 0, 0, 0));
+
+        if (shown) {
+            // degradê superior + título + botões de janela
+            LinearGradientBrush topG(Point(0, 0), Point(0, kTopScrimH),
+                                     Color(175, 0, 0, 0), Color(0, 0, 0, 0));
+            g.FillRectangle(&topG, Rect(g_layout.top.left, g_layout.top.top,
+                                        RectWidth(g_layout.top), RectHeight(g_layout.top)));
+            DrawOverlayTitle(g);
+            DrawOverlayIcon(g, g_layout.minimize, IconKind::Minimize, g_hover == Hit::Minimize);
+            DrawOverlayIcon(g, g_layout.close, IconKind::Close, g_hover == Hit::Close);
+
+            // degradê inferior + controles de transporte
+            LinearGradientBrush botG(Point(0, g_layout.bottom.top),
+                                     Point(0, g_layout.bottom.bottom),
+                                     Color(0, 0, 0, 0), Color(215, 0, 0, 0));
+            g.FillRectangle(&botG, Rect(g_layout.bottom.left, g_layout.bottom.top,
+                                        RectWidth(g_layout.bottom), RectHeight(g_layout.bottom)));
+
+            const bool playing = g_player && g_player->IsPlaying();
+            OverlayPlayButton(g, g_layout.play, playing, g_hover == Hit::Play, false);
+            DrawNextIcon(g, g_layout.next, g_hover == Hit::Next);
+            DrawOverlayVolume(g);
+            DrawOverlayIcon(g, g_layout.open, IconKind::Open, g_hover == Hit::Open);
+            DrawOverlayIcon(g, g_layout.settings, IconKind::Settings, g_hover == Hit::Settings);
+            DrawOverlayIcon(g, g_layout.fullscreen, IconKind::Fullscreen, g_hover == Hit::Fullscreen);
+
+            if (g_player && !playing) {
+                OverlayPlayButton(g, g_layout.centerPlay, false,
+                                  g_hover == Hit::CenterPlay, true);
+            }
+        }
+
+        // linha de progresso fina, sempre visível
+        DrawOverlayProgress(g, shown && (g_hover == Hit::Seek || g_dragSeek));
     }
 
-    // aurora desfocada + vidro por cima
-    DrawAurora(g, b, false);
-    LinearGradientBrush glass(Point(b.left, b.top), Point(b.left, b.bottom),
-                              g_theme.panelTop, g_theme.panelBottom);
-    g.FillPath(&glass, &panel);
+    Rect lockRect(0, 0, g_overlayW, g_overlayH);
+    BitmapData bd{};
+    if (g_overlayBitmap->LockBits(&lockRect, ImageLockModeRead,
+                                  PixelFormat32bppARGB, &bd) == Ok) {
+        const size_t rowBytes = static_cast<size_t>(g_overlayW) * 4;
+        for (int y = 0; y < g_overlayH; ++y) {
+            std::memcpy(static_cast<uint8_t*>(g_overlayBits) + static_cast<size_t>(y) * rowBytes,
+                        static_cast<uint8_t*>(bd.Scan0) + static_cast<size_t>(y) * bd.Stride,
+                        rowBytes);
+        }
+        g_overlayBitmap->UnlockBits(&bd);
+    }
 
-    // borda luminosa + reflexo no topo
-    Pen border(g_theme.panelBorder, 1.0f);
-    g.DrawPath(&border, &panel);
-
-    RECT sr = b;
-    sr.bottom = b.top + 2;
-    GraphicsPath shine;
-    RoundRectPath(shine, sr, kBarRadius);
-    SolidBrush shineBrush(g_theme.panelShine);
-    g.FillPath(&shineBrush, &shine);
-
-    DrawTitleRow(g);
-
-    DrawPlayButton(g, g_layout.play, g_player && g_player->IsPlaying(),
-                   g_hover == Hit::Play);
-    DrawSeek(g);
-    DrawVolume(g);
-    DrawIconButton(g, g_layout.open, IconKind::Open, g_hover == Hit::Open);
-    DrawIconButton(g, g_layout.settings, IconKind::Settings, g_hover == Hit::Settings);
-    DrawIconButton(g, g_layout.fullscreen, IconKind::Fullscreen, g_hover == Hit::Fullscreen);
-    DrawIconButton(g, g_layout.minimize, IconKind::Minimize, g_hover == Hit::Minimize);
-    DrawIconButton(g, g_layout.close, IconKind::Close, g_hover == Hit::Close);
+    SIZE sz{ g_overlayW, g_overlayH };
+    POINT src{ 0, 0 };
+    BLENDFUNCTION bf{};
+    bf.BlendOp = AC_SRC_OVER;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    UpdateLayeredWindow(g_overlayHwnd, nullptr, nullptr, &sz, g_overlayDC,
+                        &src, 0, &bf, ULW_ALPHA);
 }
 
 std::wstring BackendLabel(const std::wstring& b) {
@@ -1172,10 +1293,8 @@ void DrawScene(Graphics& g, const RECT& rc) {
     SolidBrush bg(g_theme.windowBg);
     g.FillRectangle(&bg, 0, 0, rc.right, rc.bottom);
 
-    // aurora desfocada cobrindo a janela toda
+    // aurora desfocada cobrindo a janela toda (fundo quando os ajustes estão abertos)
     DrawAurora(g, rc, false);
-
-    if (g_layout.visible) DrawBar(g);
     if (g_settingsOpen) DrawSettings(g);
 }
 
@@ -1279,6 +1398,124 @@ LRESULT CALLBACK VideoHostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------------------------------------------------------------------------
+// Janela de overlay (controles flutuantes sobre o vídeo)
+// ---------------------------------------------------------------------------
+LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_NCHITTEST: {
+        POINT p{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &p);
+        if (!g_fullscreen && !IsZoomed(g_hwnd)) {
+            const int e = 6;
+            if (p.x < e || p.y < e || p.x >= g_overlayW - e || p.y >= g_overlayH - e)
+                return HTTRANSPARENT;  // deixa as bordas de redimensionamento da janela principal
+        }
+        return HTCLIENT;
+    }
+    case WM_MOUSEMOVE: {
+        const int x = GET_X_LPARAM(lp);
+        const int y = GET_Y_LPARAM(lp);
+        ShowControls();
+        if (g_dragSeek) {
+            SeekToX(x);
+            RenderOverlay();
+        } else if (g_dragVolume) {
+            if (g_player) g_player->SetVolume(VolumeAt(x));
+            RenderOverlay();
+        } else {
+            const Hit h = HitTestControls(x, y);
+            if (h != g_hover) {
+                g_hover = h;
+                RenderOverlay();
+            }
+            SetCursor(LoadCursorW(nullptr, (h != Hit::None) ? IDC_HAND : IDC_ARROW));
+        }
+        if (!g_trackingMouse) {
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = hwnd;
+            TrackMouseEvent(&tme);
+            g_trackingMouse = true;
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_trackingMouse = false;
+        g_hover = Hit::None;
+        ShowControls();
+        RenderOverlay();
+        return 0;
+    case WM_LBUTTONDOWN: {
+        SetFocus(g_hwnd);
+        const int x = GET_X_LPARAM(lp);
+        const int y = GET_Y_LPARAM(lp);
+        ShowControls();
+        const Hit h = HitTestControls(x, y);
+        if (h == Hit::Seek) {
+            g_dragSeek = true;
+            SetCapture(hwnd);
+            SeekToX(x);
+            RenderOverlay();
+        } else if (h == Hit::Volume) {
+            g_dragVolume = true;
+            SetCapture(hwnd);
+            if (g_player) g_player->SetVolume(VolumeAt(x));
+            RenderOverlay();
+        } else if (h != Hit::None) {
+            DoAction(h);
+        } else if (y < kTopScrimH) {
+            POINT pt{ x, y };
+            ClientToScreen(hwnd, &pt);
+            PostMessageW(g_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(pt.x, pt.y));
+        } else {
+            SetTimer(hwnd, kTimerClick, 180, nullptr);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (g_dragSeek || g_dragVolume) {
+            g_dragSeek = false;
+            g_dragVolume = false;
+            ReleaseCapture();
+            RenderOverlay();
+        }
+        return 0;
+    case WM_LBUTTONDBLCLK: {
+        KillTimer(hwnd, kTimerClick);
+        const int x = GET_X_LPARAM(lp);
+        const int y = GET_Y_LPARAM(lp);
+        if (y < kTopScrimH && !IsZoomed(g_hwnd)) {
+            ShowWindow(g_hwnd, SW_MAXIMIZE);
+        } else if (HitTestControls(x, y) == Hit::None) {
+            PostMessageW(g_hwnd, kMsgToggleFullscreen, 0, 0);
+        }
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == kTimerClick) {
+            KillTimer(hwnd, kTimerClick);
+            TogglePlay();
+        }
+        return 0;
+    case WM_MOUSEWHEEL:
+        if (g_player) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wp);
+            g_player->SetVolume(g_player->Volume() + (delta > 0 ? 0.05f : -0.05f));
+            ShowControls();
+            RenderOverlay();
+        }
+        return 0;
+    case WM_DROPFILES:
+        PostMessageW(g_hwnd, WM_DROPFILES, wp, lp);
+        return 0;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ---------------------------------------------------------------------------
 // Janela principal
 // ---------------------------------------------------------------------------
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1321,12 +1558,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (bottom) return HTBOTTOM;
         }
 
-        POINT p{ x, y };
-        ScreenToClient(hwnd, &p);
-        if (g_layout.visible && PtIn(g_layout.bar, p.x, p.y) &&
-            HitTestControls(p.x, p.y) == Hit::None) {
-            return HTCAPTION;
-        }
         return HTCLIENT;
     }
 
@@ -1343,11 +1574,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_WINDOWPOSCHANGED: {
+        const LRESULT r = DefWindowProcW(hwnd, msg, wp, lp);
+        PositionOverlay();
+        return r;
+    }
+
+    case WM_MOVE:
+        PositionOverlay();
+        return 0;
+
     case WM_SIZE:
         if (wp != SIZE_MINIMIZED) {
             const int w = LOWORD(lp);
             const int h = HIWORD(lp);
             if (w > 0 && h > 0) LayoutUi(w, h);
+            else PositionOverlay();
+        } else {
+            PositionOverlay();
         }
         return 0;
 
@@ -1364,6 +1608,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UpdateTheme();
             ApplyDwmAttributes(hwnd);
             InvalidateRect(hwnd, nullptr, TRUE);
+            RenderOverlay();
         }
         return 0;
 
@@ -1401,14 +1646,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
 
-            if (g_timerTicks % 10 == 0 && g_layout.visible && g_player &&
-                g_player->IsPlaying()) {
-                InvalidateRect(hwnd, &g_layout.bar, FALSE);
+            UpdateControlsVisibility();
+            if (g_timerTicks % 3 == 0) RenderOverlay();
+            if (g_settingsOpen && g_player && g_player->IsPlaying() &&
+                g_timerTicks % 10 == 0) {
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
         return 0;
 
     case WM_MOUSEMOVE: {
+        if (g_overlayHwnd && IsWindowVisible(g_overlayHwnd)) return 0;
         const int x = GET_X_LPARAM(lp);
         const int y = GET_Y_LPARAM(lp);
         if (g_dragSeek) {
@@ -1450,6 +1698,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_MOUSELEAVE:
+        if (g_overlayHwnd && IsWindowVisible(g_overlayHwnd)) return 0;
         g_trackingMouse = false;
         if (g_hover != Hit::None) {
             g_hover = Hit::None;
@@ -1458,6 +1707,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_LBUTTONDOWN: {
+        if (g_overlayHwnd && IsWindowVisible(g_overlayHwnd)) return 0;
         SetFocus(hwnd);
         const int x = GET_X_LPARAM(lp);
         const int y = GET_Y_LPARAM(lp);
@@ -1489,6 +1739,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_LBUTTONUP:
+        if (g_overlayHwnd && IsWindowVisible(g_overlayHwnd)) return 0;
         if (g_dragSeek || g_dragVolume) {
             g_dragSeek = false;
             g_dragVolume = false;
@@ -1498,6 +1749,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_MOUSEWHEEL:
+        if (g_overlayHwnd && IsWindowVisible(g_overlayHwnd)) return 0;
         if (g_player) {
             const int delta = GET_WHEEL_DELTA_WPARAM(wp);
             g_player->SetVolume(g_player->Volume() + (delta > 0 ? 0.05f : -0.05f));
@@ -1561,6 +1813,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        if (g_overlayHwnd) {
+            KillTimer(g_overlayHwnd, kTimerClick);
+            DestroyWindow(g_overlayHwnd);
+            g_overlayHwnd = nullptr;
+        }
+        DestroyOverlaySurface();
         DestroyBackBuffer();
         PostQuitMessage(0);
         return 0;
@@ -1676,9 +1934,11 @@ void ToggleSettings() {
     g_settingsOpen = !g_settingsOpen;
     g_settingsHover = -1;
     if (g_videoHwnd) ShowWindow(g_videoHwnd, g_settingsOpen ? SW_HIDE : SW_SHOW);
+    if (g_overlayHwnd) ShowWindow(g_overlayHwnd, g_settingsOpen ? SW_HIDE : SW_SHOW);
     RECT rc;
     if (g_hwnd && GetClientRect(g_hwnd, &rc)) LayoutUi(rc.right, rc.bottom);
     if (g_hwnd) InvalidateRect(g_hwnd, nullptr, TRUE);
+    if (!g_settingsOpen) ShowControls();
 }
 
 }  // namespace
@@ -1759,6 +2019,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     vc.lpszClassName = L"VideoHostWnd";
     RegisterClassExW(&vc);
 
+    WNDCLASSEXW oc{};
+    oc.cbSize = sizeof(oc);
+    oc.style = CS_DBLCLKS;
+    oc.lpfnWndProc = OverlayProc;
+    oc.hInstance = inst;
+    oc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    oc.lpszClassName = L"VideoPlayerOverlay";
+    RegisterClassExW(&oc);
+
     RECT work;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     const int winW = 1100;
@@ -1785,8 +2054,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                  WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
                                  0, 0, 100, 100, g_hwnd, nullptr, inst, nullptr);
 
+    // janela popup em camadas pertencente à principal: sobrepõe o vídeo
+    // sem capturar foco e acompanha o estado "sempre no topo"
+    g_overlayHwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        oc.lpszClassName, nullptr, WS_POPUP,
+        0, 0, 100, 100, g_hwnd, nullptr, inst, nullptr);
+
     DragAcceptFiles(g_hwnd, TRUE);
     if (g_videoHwnd) DragAcceptFiles(g_videoHwnd, TRUE);
+    if (g_overlayHwnd) DragAcceptFiles(g_overlayHwnd, TRUE);
+    g_lastActivity = GetTickCount64();
 
     ShowWindow(g_hwnd, nCmdShow);
     UpdateWindow(g_hwnd);
@@ -1797,6 +2075,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     if (g_alwaysOnTop) {
         SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        PositionOverlay();
     }
 
     Backend pref = ParseBackend(g_settings.backend);
