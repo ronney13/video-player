@@ -51,7 +51,8 @@ public:
     virtual void Render() {}
 };
 
-// Cada backend só existe se compilado (HAVE_VLC / HAVE_FFMPEG no CMake).
+// Cada backend só existe se compilado (HAVE_VLC / HAVE_FFMPEG / HAVE_MPV no CMake).
 IVideoPlayer* CreateMFPlayer(void* hwnd);
 IVideoPlayer* CreateVLCPlayer(void* hwnd);
 IVideoPlayer* CreateFFmpegPlayer(void* hwnd);
+IVideoPlayer* CreateMPVPlayer(void* hwnd);

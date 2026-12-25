@@ -2,7 +2,7 @@
 //
 // - Janela sem borda, cantos arredondados (DWM), barra de controles em vidro
 //   desenhada com GDI+ (play, seek, volume, abrir, tela cheia, minimizar, fechar)
-// - Backends: libVLC, FFmpeg + SDL2 e Media Foundation (automático)
+// - Backends: libVLC, FFmpeg + SDL2, Media Foundation e mpv (automático)
 // - Auto-atualização via manifesto JSON (ver updater.hpp)
 //
 // Atalhos:
@@ -56,7 +56,7 @@ constexpr UINT_PTR kTimerRender = 1;
 constexpr UINT_PTR kTimerClick = 2;
 constexpr int IDI_APPICON = 101;
 
-enum class Backend { Auto, MF, VLC, FFmpeg };
+enum class Backend { Auto, MF, VLC, FFmpeg, MPV };
 
 HWND g_hwnd = nullptr;
 HWND g_videoHwnd = nullptr;
@@ -597,7 +597,9 @@ Hit HitTestControls(int x, int y) {
     if (PtIn(g_layout.minimize, x, y)) return Hit::Minimize;
 
     // a linha de progresso é sempre clicável (mesmo com os controles ocultos)
-    RECT s = { 0, g_layout.video.bottom - 12, g_layout.video.right, g_layout.video.bottom };
+// Usa a altura do progresso hover quando o mouse está sobre a linha, senão a altura padrão
+    int ph = (g_hover == Hit::Seek || g_dragSeek) ? kProgressHoverH : kProgressH;
+    RECT s = { 0, g_layout.video.bottom - ph, g_layout.video.right, g_layout.video.bottom };
     if (PtIn(s, x, y)) return Hit::Seek;
 
     if (!g_controlsShown) return Hit::None;
@@ -697,6 +699,8 @@ const Color kAccentB(255, 255, 118, 62);
 // Cores de Natal (activadas pelo flag g_christmasTheme)
 const Color kChristmasAccentA(255, 150, 0, 0);   // vermelho profundo
 const Color kChristmasAccentB(255, 200, 50, 0);   // laranja quente
+const Color kChristmasScrimTop(175, 0, 0, 0);     // topo escuro natal
+const Color kChristmasScrimBottom(215, 0, 0, 0);  // base escura natal
 bool g_christmasTheme = false;  // alternância via configurações ou atalho Ctrl+M
 
 void OverlayPlayButton(Graphics& g, const RECT& r, bool playing, bool hover, bool big) {
@@ -1016,8 +1020,9 @@ void RenderOverlay() {
 
         if (shown) {
             // degradê superior + título + botões de janela
-            LinearGradientBrush topG(Point(0, 0), Point(0, kTopScrimH),
-                                     Color(175, 0, 0, 0), Color(0, 0, 0, 0));
+            const Color kTopScrim = g_christmasTheme ? kChristmasScrimTop : Color(175, 0, 0, 0);
+            const Color kBotScrim = g_christmasTheme ? kChristmasScrimBottom : Color(0, 0, 0, 0);
+            LinearGradientBrush topG(Point(0, 0), Point(0, kTopScrimH), kTopScrim, Color(0, 0, 0, 0));
             g.FillRectangle(&topG, Rect(g_layout.top.left, g_layout.top.top,
                                         RectWidth(g_layout.top), RectHeight(g_layout.top)));
             DrawOverlayTitle(g);
@@ -1025,9 +1030,10 @@ void RenderOverlay() {
             DrawOverlayIcon(g, g_layout.close, IconKind::Close, g_hover == Hit::Close);
 
             // degradê inferior + controles de transporte
+            const Color kBot = g_christmasTheme ? kChristmasScrimBottom : Color(0, 0, 0, 0);
             LinearGradientBrush botG(Point(0, g_layout.bottom.top),
-                                     Point(0, g_layout.bottom.bottom),
-                                     Color(0, 0, 0, 0), Color(215, 0, 0, 0));
+                                      Point(0, g_layout.bottom.bottom),
+                                      Color(0, 0, 0, 0), kBot);
             g.FillRectangle(&botG, Rect(g_layout.bottom.left, g_layout.bottom.top,
                                         RectWidth(g_layout.bottom), RectHeight(g_layout.bottom)));
 
@@ -1076,6 +1082,7 @@ std::wstring BackendLabel(const std::wstring& b) {
     if (b == L"vlc") return L"libVLC";
     if (b == L"ffmpeg") return L"FFmpeg + SDL2";
     if (b == L"mf") return L"Media Foundation";
+    if (b == L"mpv") return L"mpv";
     return L"Automático";
 }
 
@@ -1852,6 +1859,7 @@ Backend ParseBackend(const std::wstring& s) {
     if (s == L"mf") return Backend::MF;
     if (s == L"vlc") return Backend::VLC;
     if (s == L"ffmpeg") return Backend::FFmpeg;
+    if (s == L"mpv") return Backend::MPV;
     return Backend::Auto;
 }
 
@@ -1865,6 +1873,10 @@ IVideoPlayer* TryCreate(Backend b) {
     case Backend::FFmpeg:
         return CreateFFmpegPlayer(g_videoHwnd);
 #endif
+#ifdef HAVE_MPV
+    case Backend::MPV:
+        return CreateMPVPlayer(g_videoHwnd);
+#endif
     case Backend::MF:
         return CreateMFPlayer(g_videoHwnd);
     default:
@@ -1876,7 +1888,7 @@ IVideoPlayer* CreateBackend(Backend pref) {
     if (pref != Backend::Auto) {
         if (IVideoPlayer* p = TryCreate(pref)) return p;
     }
-    for (Backend b : { Backend::VLC, Backend::FFmpeg, Backend::MF }) {
+    for (Backend b : { Backend::VLC, Backend::FFmpeg, Backend::MF, Backend::MPV }) {
         if (IVideoPlayer* p = TryCreate(b)) return p;
     }
     return nullptr;
@@ -1906,15 +1918,15 @@ void SwitchBackend() {
 }
 
 void CycleBackend() {
-    static const wchar_t* order[] = { L"auto", L"vlc", L"ffmpeg", L"mf" };
+    static const wchar_t* order[] = { L"auto", L"vlc", L"ffmpeg", L"mf", L"mpv" };
     int idx = 0;
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         if (g_settings.backend == order[i]) {
             idx = i;
             break;
         }
     }
-    g_settings.backend = order[(idx + 1) % 4];
+    g_settings.backend = order[(idx + 1) % 5];
     settings::Save(g_settings);
     SwitchBackend();
 }

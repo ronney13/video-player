@@ -102,6 +102,24 @@ if(EXISTS "${FFMPEG_ROOT}/include/libavcodec/avcodec.h" AND EXISTS "${SDL2_ROOT}
 endif()
 
 # ---------------------------------------------------------------------------
+# mpv (opcional) - vendor\mpv via setup-deps.ps1 (ou sistema)
+# ---------------------------------------------------------------------------
+set(MPV_ROOT "${ROOT}/vendor/mpv" CACHE PATH "SDK do mpv")
+if(EXISTS "${MPV_ROOT}/lib/libmpv.lib" OR EXISTS "${MPV_ROOT}/lib/libmpv.dll")
+    message(STATUS "mpv: ${MPV_ROOT}")
+    target_sources(video_player PRIVATE src/player_mpv.cpp)
+    target_include_directories(video_player SYSTEM PRIVATE "${MPV_ROOT}/include")
+    target_link_directories(video_player PRIVATE "${MPV_ROOT}/lib")
+    target_link_libraries(video_player PRIVATE libmpv)
+    target_compile_definitions(video_player PRIVATE HAVE_MPV=1)
+    add_custom_command(TARGET video_player POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${MPV_ROOT}/bin/libmpv.dll"
+                "$<TARGET_FILE_DIR:video_player>"
+        COMMENT "Copiando runtime do mpv")
+endif()
+
+# ---------------------------------------------------------------------------
 # Teste mínimo do MFPlay (só para diagnóstico, não é instalado)
 # ---------------------------------------------------------------------------
 add_executable(mf_min WIN32 tests/mf_min.cpp)
